@@ -939,12 +939,26 @@ def new_rules(state, posts):
 RP_RUN_H, RP_X, RP_DREP, RP_MOVE = 6.0, 2.0, 20e3, 0.10   # ↩️: серия в канале, рост отдачи за час (раз и $), ход цены за сутки
 RP_X0, RP_DREP0 = 1.5, 10e3     # ↩️ всплеск отдачи: первый за час рост ×1,5 и +10 тыс. $ уже должен быть сильным (×2 и +20 тыс. $)
 LOOKBACK_RP_H = 10.0            # ↩️: серия ≥ 6 ч и всплески за прошлые часы — посты тянем глубже, но только раз в 15 мин
+_rp_fin = {"T": 0, "s": set()}  # ↩️: монеты свечи T, по которым решение уже принято, — при повторе свечи их не трогаем
 
 
 def _fut_sym(coin):
     """Фьючерс Binance для монеты из маржинального канала: PEPE → 1000PEPE и т. п.; None, если бессрочного контракта нет."""
     trader.contract("BTC")                                     # загружает список бессрочных контрактов USDT
     return next((p + coin for p in ("", "1000", "10000", "100000", "1000000") if f"{p}{coin}USDT" in trader._contracts), None)
+
+
+def _fund_last8(fs):
+    """Фандинг последнего начисления в пересчёте на 8 ч для фильтров 📢 и 🆕 — то же, что trader.funding_last8, но сбой
+    запроса не путается с «начислений ещё не было». Возвращает (ответил ли Binance, ставка): (False, None) — запрос не
+    прошёл, правило повторит проверку позже (раньше при сбое монета входила вовсе без фильтра фандинга); (True, None) —
+    у фьючерса за двое суток не было начислений: вход без фильтра, как и было."""
+    now = time.time()
+    fr = trader.funding_rates(fs, now - 2 * 86400)
+    if fr is None:
+        return False, None
+    fr = [x for x in fr if x[0] <= now + 60]
+    return True, (fr[-1][1] if fr else None)
 
 
 def repay_due(state):
@@ -958,13 +972,14 @@ def repay_rule(state, posts):
     канала за эту свечу: монета в канале непрерывно ≥ 6 ч (разрывы ≤ 30 мин), отдача за 24 ч (REP) выросла в ≥ 2 раза к посту
     часовой давности (45–75 мин назад) и не меньше чем на 20 тыс. $, причём резко: это первый за час пост монеты с ростом
     отдачи ×1,5 и +10 тыс. $ (отсчёт часа — от прошлого такого поста, как в бэктесте), цена фьючерса за сутки изменилась
-    на ≥ 10% в любую сторону → виртуальный шорт. Только виртуальные сделки. Возвращает сообщения для чата."""
+    на ≥ 10% в любую сторону → виртуальный шорт. Binance не отдал список фьючерсов или свечи монеты — свеча не отмечается,
+    и следующий проход (до 8 мин после закрытия свечи, как у 💸) повторит проверку. Только виртуальные сделки. Возвращает
+    сообщения для чата."""
     T = candle_due(state, "rp_last_T", "ОТДАЧА")
     if T is None:
         return []
     if not posts or posts[-1]["ts"] > T - (LOOKBACK_RP_H - 0.5) * 3600:   # проход начался до закрытия свечи или канал не ответил
         return candle_retry("rp_last_T", "посты канала не получены на нужную глубину")
-    candle_done(state, "rp_last_T", T)
     gap = GAP_MIN * 60; hits = {}
     for s in {s for q in posts if T - 900 <= q["ts"] < T for s in q.get("rows_all", {})}:
         ser = sorted((q["ts"], q["rows_all"][s]) for q in posts if s in q.get("rows_all", {}) and q["ts"] < T)   # от старых к новым
@@ -985,10 +1000,22 @@ def repay_rule(state, posts):
             if ts >= T - 900 and run_h >= RP_RUN_H and rep >= RP_X * max(rep1, 1.0) and rep - rep1 >= RP_DREP:
                 hits[s] = (row, rep, rep1, run_h, start <= posts[-1]["ts"])   # серия упёрлась в глубину выборки — на деле длиннее
                 break
-    msgs = []
+    if _rp_fin["T"] != T:
+        _rp_fin.update(T=T, s=set())
+    msgs, miss, nolist = [], [], False
     for s, (row, rep, rep1, run_h, capped) in hits.items():
-        fs = _fut_sym(s)
+        if s in _rp_fin["s"]:
+            continue                                            # решение по монете в этой свече уже принято (повтор свечи)
+        fs = None if nolist else _fut_sym(s)
+        if not fs and not trader._contracts:
+            nolist = True                                       # Binance не отдал список фьючерсов — это не «нет фьючерса»:
+            miss.append(s)                                      # повтор; остальные монеты в этом проходе список не запрашивают
+            continue
         k = _closed_15m(fs, T, 98) if fs else None
+        if fs and k is None:
+            miss.append(fs)                                     # сбой сети или свеча ещё не закрыта — повтор
+            continue
+        _rp_fin["s"].add(s)
         if not k or len(k) < 97:
             log("ОТДАЧА", s, "— нет фьючерса Binance или свечей за сутки")
             continue
@@ -1010,6 +1037,16 @@ def repay_rule(state, posts):
             msgs.append(m + "\n↩️⁷ тот же шорт, выход через 7 суток")        # обычно журналы входят вместе — одной строкой
         else:
             msgs += [x for x in (m, m7) if x]
+    if miss and time.time() - T < 480:
+        # список фьючерсов или свечи не получены: свеча не отмечается, следующий проход (до 8 мин после закрытия) повторит
+        # проверку — раньше свеча отмечалась до запроса свечей, и один сбой Binance терял сигнал. Монеты, по которым решение
+        # уже принято, повторно не проверяются (_rp_fin; после перезапуска бота — по открытой сделке и кулдауну журнала)
+        _skip_why["rp_last_T"] = "Binance не отдал " + ("список фьючерсов" if nolist else "свечи по " + ", ".join(miss))
+    else:
+        candle_done(state, "rp_last_T", T)
+        if miss:
+            log("ОТДАЧА", f"{datetime.fromtimestamp(T, timezone.utc):%d.%m %H:%M}: отдача выросла, но Binance так и не отдал "
+                + ("список фьючерсов —" if nolist else "свечи —"), ", ".join(miss))
     return msgs
 
 
@@ -1031,7 +1068,8 @@ def repay_wide_rule(state, posts):
     позже отметки); отдача за 24 ч (REP) выросла к значению 4 ч назад в ≥ 1,5 раза и не меньше 20 тыс. $; займ (BOR) при этом
     не вырос в 1,5 раза до 50+ тыс. $; цена фьючерса за 4 ч изменилась на ≥ 5% в любую сторону; у фьючерса есть свечи за
     сутки → виртуальный шорт на 7 суток без тейка, стоп +50%, плечо ×1. Новая сделка по монете — когда прежняя закрыта и с её
-    входа прошло ≥ 24 ч (журнал). Только виртуальные сделки. Возвращает сообщения для чата."""
+    входа прошло ≥ 24 ч (журнал). Binance не отдал свечи или список фьючерсов — час не отмечается, повтор на следующих
+    проходах (до 8 мин после закрытия часа). Только виртуальные сделки. Возвращает сообщения для чата."""
     T = candle_due(state, "rw_last_T", "ОТДАЧА 4Ч", step=3600)
     if T is None:
         return []
@@ -1056,9 +1094,13 @@ def repay_wide_rule(state, posts):
         if bor >= RW_BOR_X * bor0 and bor >= RW_BOR_MIN:
             continue                                            # займ тоже вырос — монету набирают, а не отдают
         cands.append((s, bor0, bor, rep0, rep))
-    msgs, flat, nofut, miss = [], [], [], []
+    msgs, flat, nofut, miss, nolist = [], [], [], [], False
     for s, bor0, bor, rep0, rep in cands:
-        fs = _fut_sym(s)
+        fs = None if nolist else _fut_sym(s)
+        if not fs and not trader._contracts:
+            nolist = True                                       # Binance не отдал список фьючерсов — это не «нет фьючерса»
+            miss.append(s)                                      # (раньше час отмечался проверенным): повтор, как при сбое
+            continue                                            # свечей; остальные монеты в этом проходе список не запрашивают
         k = _closed_15m(fs, T, 98) if fs else None
         if not fs or (k and len(k) < 97):
             nofut.append(s if not fs else f"{fs} (моложе суток)")
@@ -1080,9 +1122,9 @@ def repay_wide_rule(state, posts):
         if m:
             msgs.append(m)
     if miss and time.time() - T < 480:
-        # свечи не получены: час не отмечается, следующий проход (до 8 мин после закрытия) повторит проверку; уже открытые
-        # сделки повторно не откроются (у монеты открыта сделка), остальные монеты проверятся заново
-        _skip_why["rw_last_T"] = "Binance не отдал свечи по " + ", ".join(miss)
+        # свечи или список фьючерсов не получены: час не отмечается, следующий проход (до 8 мин после закрытия) повторит
+        # проверку; уже открытые сделки повторно не откроются (у монеты открыта сделка), остальные монеты проверятся заново
+        _skip_why["rw_last_T"] = "Binance не отдал " + ("список фьючерсов" if nolist else "свечи по " + ", ".join(miss))
     else:
         candle_done(state, "rw_last_T", T)
         hh = f"{datetime.fromtimestamp(T, timezone.utc):%d.%m %H:%M}"
@@ -1091,7 +1133,7 @@ def repay_wide_rule(state, posts):
         if nofut:
             log("ОТДАЧА 4Ч", f"{hh}: отдача выросла, но нет фьючерса Binance —", ", ".join(nofut))
         if miss:
-            log("ОТДАЧА 4Ч", f"{hh}: Binance так и не отдал свечи —", ", ".join(miss))
+            log("ОТДАЧА 4Ч", f"{hh}: Binance так и не отдал", "список фьючерсов —" if nolist else "свечи —", ", ".join(miss))
     if len(msgs) > 1:                                           # всплески отдачи идут волнами — одно сообщение на час
         return [f"💸 Широкая отдача на закрытии часа {datetime.fromtimestamp(T, timezone.utc):%d.%m %H:%M} UTC: "
                 f"{len(msgs)} шорт(ов)\n" + "\n".join(msgs)]
@@ -1627,7 +1669,8 @@ def _bf_open(state, fs, note, px, hold_h=None):
 def borrow_factor_rule(state):
     """Фактор займа (журнал 🏦, research/s10/ВЫВОДЫ.md): раз в сутки, в первый проход после 01:00 UTC (если бот лежал — до 04:00).
     Для каждой монеты — сколько постов маржинального канала за 7 суток до 00:00 UTC её упоминали (журнал margin_posts.json;
-    если в нём пауза дольше 2 ч — догружаем 7 суток канала). Среди фьючерсов Binance старше 30 суток с объёмом за 7 суток
+    если в нём пауза дольше 2 ч — догружаем 7 суток канала; пауза осталась и после полной догрузки — молчал сам канал,
+    в этот день больше не догружаем и считаем по тому, что есть). Среди фьючерсов Binance старше 30 суток с объёмом за 7 суток
     ≥ 10 млн $/сут и фандингом не дешевле −0,1% за 8 ч — 10 монет с наибольшим числом постов, из них 5 самых волатильных →
     виртуальный шорт на 7 суток без тейка, плечо ×1. Если Binance не отдал свечи — повтор через 5 мин (до 4 попыток).
     Возвращает сообщения для чата."""
@@ -1653,12 +1696,21 @@ def borrow_factor_rule(state):
         ts = sorted(v[0] for v in _bf_log.values() if lo <= v[0] < day0)
         return ts, max(b - a for a, b in zip([lo] + ts, ts + [day0]))
     ts, gap = coverage()
-    if gap > BF_GAP_H * 3600:
-        bf_record(fetch_posts((now - lo) / 3600 + 1, max_pages=250))
+    if gap > BF_GAP_H * 3600 and state.get("bf_gap_day") != day0:
+        got = fetch_posts((now - lo) / 3600 + 1, max_pages=250)
+        bf_record(got)
         ts, gap = coverage()
-        if gap > BF_GAP_H * 3600 and not last:
-            log("ФАКТОР ЗАЙМА", f"{day}: в постах канала за 7 суток пауза {gap / 3600:.1f} ч — повтор через 5 мин")
-            return []
+        if gap > BF_GAP_H * 3600:
+            if got and min(p["ts"] for p in got) <= lo:
+                # догрузка дошла до начала окна, а пауза осталась — значит, молчал сам канал (в 2026 г. так в 28 днях
+                # из 294). Ещё одна загрузка 7 суток (~100 страниц t.me) её не закроет: раньше правило повторяло её до
+                # четырёх раз и входило в ~01:15 вместо 01:00. В этот день больше не догружаем, считаем по тому, что есть
+                state["bf_gap_day"] = day0
+                log("ФАКТОР ЗАЙМА", f"{day}: в постах канала за 7 суток пауза {gap / 3600:.1f} ч и после полной догрузки — "
+                                    "молчал сам канал, считаю по тем постам, что есть")
+            elif not last:                                   # догрузка оборвалась (t.me не ответил) — как раньше
+                log("ФАКТОР ЗАЙМА", f"{day}: в постах канала за 7 суток пауза {gap / 3600:.1f} ч — повтор через 5 мин")
+                return []
     cnt = {}
     for t0, coins in _bf_log.values():
         if lo <= t0 < day0:
@@ -1744,16 +1796,16 @@ def _ann_kind(title):
 
 
 def _delist_coins(art):
-    """Монеты из объявления о делистинге спота / фьючерса или Monitoring Tag ([] — не нашлись)."""
+    """Монеты из объявления о делистинге спота / фьючерса или Monitoring Tag ([] — не нашлись; None — список монет
+    в тексте объявления, а Binance его не отдал: announce_rule повторит на следующем проходе)."""
     t = art["title"]; kind_ = _ann_kind(t)
     if kind_ == "FD":                                        # тикер — от одной буквы (фьючерсы A, B, G, S, T, W…)
         syms = re.findall(r"\b([A-Z0-9]{1,20})USDT\b", t)
-        for _ in range(0 if syms else 3):                    # «Multiple … Contracts» — список в тексте объявления
-            d = _ann_get(ANN_DETAIL.format(code=art["code"]))
-            if isinstance(d, dict):
-                syms = re.findall(r"\b([A-Z0-9]{1,20})USDT\b", re.sub(r"<[^>]+>", " ", str(d.get("body") or "")))
-                break
-            time.sleep(3)
+        if not syms:                                         # «Multiple … Contracts» — список в тексте объявления.
+            d = _ann_get(ANN_DETAIL.format(code=art["code"]))   # Один запрос за проход: раньше — три подряд с паузами
+            if not isinstance(d, dict):                      # по 3 с, после чего объявление терялось
+                return None
+            syms = re.findall(r"\b([A-Z0-9]{1,20})USDT\b", re.sub(r"<[^>]+>", " ", str(d.get("body") or "")))
         return sorted(set(syms))
     if kind_ == "MT":
         m = (re.search(r"Monitoring Tag to (?:Include )?(.+?)(?: on \d|$)", t)
@@ -1815,40 +1867,102 @@ def ann_poll(state, every=55):
     return sorted(new, key=lambda a: a["ts"])
 
 
+def _an_try(state, a, c, kind_, name, age):
+    """Попытка входа 📢 по монете c объявления a. Возвращает (итог, текст): "вход" — сообщение для чата; "пропуск" —
+    причина, окончательно; "сбой" — чего не отдал Binance (монета ждёт следующего прохода). Раньше пустой список
+    контрактов читался как «нет фьючерса», а несостоявшийся запрос цены — как «уже открыта»."""
+    fs = _fut_sym(c)
+    if not fs:
+        return ("пропуск", f"{c} (нет фьючерса)") if trader._contracts else ("сбой", "список фьючерсов")
+    ok, f8 = _fund_last8(fs)                                 # последнее начисление, как в бэктесте (не прогноз следующего)
+    if not ok:
+        return "сбой", "фандинг"
+    if f8 is not None and f8 < AN_FUND_MIN:
+        return "пропуск", f"{fs} (фандинг {f8 * 100:+.3f}%/8 ч)"
+    note = f"{name}: «{a['title']}», опубликовано {age:.0f} мин назад"
+    was = _virt_is_open(state, "virtual_AN", fs)
+    m = trader.virt_open(state, "virtual_AN", fs, kind_, note)
+    if m:
+        return "вход", m
+    return ("пропуск", f"{fs} (уже открыта)") if was else ("сбой", "цену")
+
+
 def announce_rule(state, new):
     """Объявления Binance (журнал 📢, research/s12/ВЫВОДЫ.md, стратегия B): делистинг спота («Binance Will Delist …»),
     делистинг фьючерса, Monitoring Tag → виртуальный шорт фьючерса каждой монеты, если объявлению не больше 60 мин и фандинг
-    не дешевле −0,1% за 8 ч; 7 суток без тейка, стоп +25%, плечо ×1. Возвращает сообщения для чата."""
-    msgs = []
-    for a in new:
-        kind_ = _ann_kind(a["title"])
-        if not kind_:
-            continue
-        age = (time.time() - a["ts"]) / 60
-        name = {"MT": "Monitoring Tag", "DL": "делистинг спота", "FD": "делистинг фьючерса"}[kind_]
-        if age > AN_FRESH_MIN:
-            log("ОБЪЯВЛЕНИЕ", f"{name}: «{a['title']}» — {age:.0f} мин назад, позже {AN_FRESH_MIN} мин, сделок нет")
-            continue
-        coins = _delist_coins(a)
-        out, skip = [], ([] if coins else ["монеты в объявлении не найдены"])
-        for c in coins:
-            fs = _fut_sym(c)
-            if not fs:
-                skip.append(f"{c} (нет фьючерса)")
+    не дешевле −0,1% за 8 ч; 7 суток без тейка, стоп +25%, плечо ×1. Если Binance не отдал список фьючерсов, фандинг, цену
+    или текст объявления, монета не теряется: она ждёт в state["an_retry"] и проверяется на следующих проходах, пока
+    объявлению не больше 60 мин (как объявления у 🅱️). После первого сбоя в проходе остальные монеты Binance не
+    запрашивают — ждут следующего прохода, а сбойная встаёт в конец очереди. Возвращает сообщения для чата."""
+    now = time.time(); msgs = []
+    names = {"MT": "Monitoring Tag", "DL": "делистинг спота", "FD": "делистинг фьючерса"}
+    todo = list(new) + list(state.get("an_retry") or [])     # сначала новые объявления, потом ждавшие повтора
+    keep, tail, rep, down = [], [], {}, None                 # не проверенные в этом проходе; сбойные; отчёт по объявлениям;
+                                                             # чего Binance не отдал в этом проходе
+
+    def later(lst, a, r, c, why):                            # монета c (None — всё объявление) ждёт следующего прохода
+        lst.append(dict(a, why=why, **({"coin": c} if c else {})))   # копия: объявление читает и spot_listing_rule
+        r["wait"].append(c or "монеты объявления")
+        if why not in r["why"]:
+            r["why"].append(why)
+    i = 0
+    try:
+        for i, a in enumerate(todo):
+            kind_ = _ann_kind(a["title"])
+            if not kind_:
                 continue
-            f8 = trader.funding_last8(fs)                    # последнее начисление, как в бэктесте (не прогноз следующего)
-            if f8 is not None and f8 < AN_FUND_MIN:
-                skip.append(f"{fs} (фандинг {f8 * 100:+.3f}%/8 ч)")
+            name = names[kind_]; age = (now - a["ts"]) / 60
+            waited = "why" in a                              # запись из state["an_retry"] — ждала повтора
+            if age > AN_FRESH_MIN and not waited:
+                log("ОБЪЯВЛЕНИЕ", f"{name}: «{a['title']}» — {age:.0f} мин назад, позже {AN_FRESH_MIN} мин, сделок нет")
                 continue
-            note = f"{name}: «{a['title']}», опубликовано {age:.0f} мин назад"
-            m = trader.virt_open(state, "virtual_AN", fs, kind_, note)
-            if m:
-                out.append(m)
+            r = rep.setdefault(a.get("code") or a["title"], {"a": a, "name": name, "age": age, "new": False,
+                                                               "out": [], "skip": [], "gone": [], "wait": [], "why": []})
+            r["new"] = r["new"] or not waited
+            if age > AN_FRESH_MIN:                           # ждала повтора, а Binance так и не ответил
+                r["gone"].append(f"{a.get('coin') or 'монеты объявления'} — {a['why']}")
+                continue
+            if a.get("coin"):
+                coins = [a["coin"]]
             else:
-                skip.append(f"{fs} (уже открыта)")
-        log("ОБЪЯВЛЕНИЕ", f"{name}: «{a['title']}» → шорт: {len(out)}" + (f"; пропуск: {', '.join(skip)}" if skip else ""))
-        if out:
-            msgs.append(f"📢 Binance: {a['title']}\n" + "\n".join(out))
+                coins = _delist_coins(a)
+                if coins is None:
+                    later(tail, a, r, None, "текст объявления")
+                    continue
+                if not coins:
+                    r["skip"].append("монеты в объявлении не найдены")
+            for c in coins:
+                if down:                                     # Binance в этом проходе уже не ответил — без новых запросов
+                    later(keep, a, r, c, down)
+                    continue
+                res, txt = _an_try(state, a, c, kind_, name, age)
+                if res == "вход":
+                    r["out"].append(txt)
+                elif res == "пропуск":
+                    r["skip"].append(txt)
+                else:
+                    down = txt
+                    later(tail, a, r, c, txt)
+    finally:
+        # очередь повтора пишется и при неожиданной ошибке: объявление, на котором она случилась, из очереди выпадает
+        # (иначе ошибка повторялась бы каждый проход), остальные ждут дальше. Не проверенные — первыми, сбойные — в конец
+        left = keep + todo[i + 1:] + tail
+        if left:
+            state["an_retry"] = left
+        else:
+            state.pop("an_retry", None)
+    for r in rep.values():
+        a = r["a"]
+        if r["out"]:
+            msgs.append(f"📢 Binance: {a['title']}\n" + "\n".join(r["out"]))
+        if not (r["new"] or r["out"] or r["skip"] or r["gone"]):
+            continue                                         # всё ещё ждёт повтора — строка об этом уже была
+        log("ОБЪЯВЛЕНИЕ", f"{r['name']}: «{a['title']}»"
+            + ("" if r["new"] else f" (повтор, {r['age']:.0f} мин после публикации)")
+            + f" → шорт: {len(r['out'])}" + (f"; пропуск: {', '.join(r['skip'])}" if r["skip"] else "")
+            + (f"; без сделки — Binance за {AN_FRESH_MIN} мин так и не отдал: {', '.join(r['gone'])}" if r["gone"] else "")
+            + (f"; ждут повтора: {', '.join(r['wait'])} — Binance не отдал {', '.join(r['why'])}; повтор каждый проход, пока "
+               f"объявлению не больше {AN_FRESH_MIN} мин" if r["wait"] else ""))
     return msgs
 
 
@@ -2120,40 +2234,70 @@ def newtoken_rule(state):
     """Первый займ свежего токена (журнал 🆕, research/s12/ВЫВОДЫ.md, стратегия A): монета впервые появилась в маржинальном
     канале, объявление о её спотовом листинге на Binance вышло в пределах ±10 суток от первого поста (и уже известно);
     через 24 ч после первого поста (если бот лежал — до 72 ч) и при фандинге не дешевле −0,1% за 8 ч — виртуальный шорт
-    фьючерса на 21 сутки без тейка, стоп +60%, выход при фандинге ≤ −0,5%/8 ч два раза подряд, плечо ×1."""
+    фьючерса на 21 сутки без тейка, стоп +60%, выход при фандинге ≤ −0,5%/8 ч два раза подряд, плечо ×1. Монета отмечается
+    проверенной, только когда решение окончательное (вход, пропуск по условиям правила или вышли 72 ч). Если Binance не отдал
+    список фьючерсов, фандинг или цену — повтор на следующих проходах (state["nt_wait"]), с паузой до 5 мин."""
     nt_track(state)
     now = time.time(); msgs = []
     done = state.setdefault("nt_done", {}); lst = state.get("ann_list", {})
-    for c, t1 in list(state.get("nt_first", {}).items()):
+    first = state.get("nt_first", {})
+    wait = {c: w for c, w in (state.get("nt_wait") or {}).items() if c in first and c not in done}   # монета → [когда
+    for c, t1 in list(first.items()):                        # повторить, сколько раз не вышло, чего не отдал Binance]
         if c in done or now < t1 + NT_DELAY_H * 3600:
             continue
         sa = lst.get(c)
         fresh = sa is not None and abs(sa - t1) <= NT_WIN_D * 86400
         if not fresh and now <= t1 + NT_LATE_H * 3600:
             continue                                         # объявление о листинге может выйти позже — ждём до 72 ч
-        why = None
+        w = wait.get(c)
+        why = miss = None                                    # причина пропуска (окончательно) и чего не отдал Binance (повтор)
         if now > t1 + NT_LATE_H * 3600 and fresh:
-            why = f"прошло больше {NT_LATE_H} ч после первого поста"
+            why = f"прошло больше {NT_LATE_H} ч после первого поста" + (f" (Binance так и не отдал {w[2]})" if w else "")
         elif not fresh:
             why = "нет объявления о спотовом листинге Binance в пределах ±10 суток"
+        elif w and now < w[0]:
+            continue                                         # после сбоя Binance — не раньше назначенного времени
         fs = None if why else _fut_sym(c)
         if not why and not fs:
-            why = "нет фьючерса Binance"
-        f8 = trader.funding_last8(fs) if fs else None        # последнее начисление, как в бэктесте (не прогноз следующего)
+            if trader._contracts:
+                why = "нет фьючерса Binance"
+            else:
+                miss = "список фьючерсов"                    # раньше пустой список читался как «нет фьючерса»
+        ok, f8 = _fund_last8(fs) if fs else (True, None)     # последнее начисление, как в бэктесте (не прогноз следующего)
         fh = f8 / 8 if f8 is not None else None
-        if not why and fh is not None and fh * 8 < NT_FUND_MIN:
+        if fs and not ok:
+            miss = "фандинг"
+        elif not why and fh is not None and fh * 8 < NT_FUND_MIN:
             why = f"фандинг {fh * 8 * 100:+.3f}%/8 ч дешевле −0,1%"
+        if not why and not miss:
+            note = (f"впервые в маржинальном канале {datetime.fromtimestamp(t1, timezone.utc):%d.%m %H:%M} UTC, спотовый "
+                    f"листинг объявлен {datetime.fromtimestamp(sa, timezone.utc):%d.%m %H:%M} UTC, фандинг "
+                    + (f"{fh * 8 * 100:+.3f}%/8 ч" if fh is not None else "нет данных"))
+            was = _virt_is_open(state, "virtual_NT", fs)
+            m = trader.virt_open(state, "virtual_NT", fs, "NT", note)
+            if m or was:
+                log("НОВЫЙ ТОКЕН", fs, note + ("" if m else " — уже открыта"))
+                if m:
+                    msgs.append(m)
+            else:
+                miss = "цену"                                # раньше несостоявшийся запрос цены читался как «уже открыта»
+        if miss:
+            # решение не принято — монета не отмечается: следующий проход повторит, потом пауза растёт до 5 мин (окно входа —
+            # до 72 ч после первого поста, стучаться каждый проход двое суток незачем). В журнал — один раз
+            n = (w[1] if w else 0) + 1
+            wait[c] = [now + min(300, 60 * (n - 1)), n, miss]
+            if n == 1:
+                log("НОВЫЙ ТОКЕН", f"{c}: Binance не отдал {miss} — монета не отмечена, повтор на следующих проходах "
+                                   f"(до {NT_LATE_H} ч после первого поста)")
+            continue
+        wait.pop(c, None)
         done[c] = now
         if why:
             log("НОВЫЙ ТОКЕН", f"{c}: пропуск — {why}")
-            continue
-        note = (f"впервые в маржинальном канале {datetime.fromtimestamp(t1, timezone.utc):%d.%m %H:%M} UTC, спотовый листинг "
-                f"объявлен {datetime.fromtimestamp(sa, timezone.utc):%d.%m %H:%M} UTC, фандинг "
-                + (f"{fh * 8 * 100:+.3f}%/8 ч" if fh is not None else "нет данных"))
-        m = trader.virt_open(state, "virtual_NT", fs, "NT", note)
-        log("НОВЫЙ ТОКЕН", fs, note + ("" if m else " — уже открыта"))
-        if m:
-            msgs.append(m)
+    if wait:
+        state["nt_wait"] = wait
+    else:
+        state.pop("nt_wait", None)
     for k in [k for k, ts in done.items() if ts < now - 60 * 86400]:
         del done[k]
     return msgs
@@ -2620,6 +2764,35 @@ UL_CLIFF, UL_ANY, UL_GROUP_D = 5.0, 25.0, 2    # разлок с cliff ≥ 5% м
 UL_LATE_H, UL_STALE_H, UL_PX = 24, 36, (0.8, 1.25)   # вход — до 24 ч позже срока; расписание монеты — не старше 36 ч; цена
                                                      # фьючерса к цене CMC (у разных монет бывают одинаковые тикеры)
 UL_BATCH, UL_PASS_S, UL_TRIES = 15, 15, 3      # за проход — до 15 монет и 15 с запросов к CMC; монету, не отданную 3 раза, — до завтра
+CB_SLOW_S, CB_FAILS, CB_HOLD_S, CB_ROUND_H = 10, 3, 600, 6   # предохранитель расписаний 🔓 и 🔑: сбой дольше 10 с — источник
+                                               # завис; 3 таких подряд — пауза 10 мин; очередь 🔓 старше 6 ч — со свежим списком
+
+
+def _cb_note(u, key, ok, took, tag, src):
+    """Предохранитель зависшего источника расписаний (CoinMarketCap у 🔓; файлы DefiLlama и coins.llama.fi у 🔑). Раньше при
+    зависшем источнике правило каждый проход ждало таймаут запроса (15–30 с) и так перебирало всю очередь, по три попытки
+    на монету, — до 15–19 часов замедленных проходов. Теперь после CB_FAILS зависших запросов подряд (сбой дольше
+    CB_SLOW_S секунд; счётчик u["cb"][key]) очередь правила стоит CB_HOLD_S секунд (u["hold"]), потом по одной пробе за
+    паузу: источник ответил — счётчик сбрасывается, снова завис — снова пауза. Быстрый отказ (например, 404 у одного
+    проекта) времени не отнимает и предохранитель не трогает. В журнал — строка, когда предохранитель сработал, и строка,
+    когда источник ожил. ok — ответил ли источник, took — сколько секунд занял запрос. True — очередь этого прохода прервать."""
+    cb = u.get("cb") or {}
+    if ok:
+        if cb.pop(key, 0) >= CB_FAILS:
+            log(tag, f"{src} снова отвечает — обновление расписания продолжается")
+    elif took >= CB_SLOW_S:
+        cb[key] = min(cb.get(key, 0) + 1, CB_FAILS + 1)
+        if cb[key] == CB_FAILS:
+            log(tag, f"{src} завис ({CB_FAILS} запроса подряд без ответа) — очередь расписаний ждёт: одна проба раз в "
+                     f"{CB_HOLD_S // 60} мин, пока не ответит")
+    if cb:
+        u["cb"] = cb
+    else:
+        u.pop("cb", None)
+    if not ok and took >= CB_SLOW_S and cb.get(key, 0) >= CB_FAILS:
+        u["hold"] = time.time() + CB_HOLD_S
+        return True
+    return False
 
 
 def _ul_ts(s):
@@ -2729,10 +2902,14 @@ def unlock_rule(state):
     по 15 монет за проход (полный круг — около 40 мин). Крупный разлок (_ul_candidates): cliff ≥ 5% монет в обращении или
     любой ≥ 25%. Цена фьючерса сверяется с ценой CMC (0,8–1,25): у разных монет бывают одинаковые тикеры. → Виртуальный
     шорт за 7 сут до разлока (бот опоздал — до 24 ч позже срока), выход через сутки после разлока, без тейка, стоп +50%,
-    плечо ×1. Перенос разлока до входа — вход по новой дате; после входа — выход по прежней. Сообщения для чата."""
+    плечо ×1. Перенос разлока до входа — вход по новой дате; после входа — выход по прежней. Если CoinMarketCap завис,
+    очередь расписаний ждёт (_cb_note); очередь старше 6 ч начинается заново со свежим списком. Сообщения для чата."""
     now = time.time(); u = state.setdefault("ul", {}); msgs = []
     sched = u.setdefault("sched", {}); done = u.setdefault("done", {}); listed = False
-    if not u.get("queue") and now - u.get("list_t", 0) >= UL_EVERY and now >= u.get("next", 0):
+    # очередь не пройдена за 6 ч (CoinMarketCap висел, бот стоял): цены CMC в ней устарели для сверки с фьючерсом — заново
+    # со свежим списком; в обычной работе круг занимает до 40 мин, и это условие не срабатывает
+    old_q = bool(u.get("queue")) and now - u.get("list_t", 0) >= CB_ROUND_H * 3600
+    if (old_q or (not u.get("queue") and now - u.get("list_t", 0) >= UL_EVERY)) and now >= u.get("next", 0):
         tok = _ul_listing(); listed = True                   # 14 запросов — расписание монет начнётся со следующего прохода
         if tok:
             u.update(tok=tok, queue=sorted(tok, key=int), list_t=now, tries={}, n_ev=0)
@@ -2751,11 +2928,13 @@ def unlock_rule(state):
                               "через 10 мин")
     q = u.get("queue") or []; tok = u.get("tok") or {}; tries = u.setdefault("tries", {}) if q else {}
     t0 = time.time(); n = fails = 0
-    while q and not listed and n < UL_BATCH and time.time() - t0 < UL_PASS_S and fails < 3:
+    while (q and not listed and now >= u.get("hold", 0)      # hold — пауза предохранителя: CoinMarketCap завис (_cb_note)
+           and n < UL_BATCH and time.time() - t0 < UL_PASS_S and fails < 3):
         cid = q.pop(0); n += 1
         if cid not in tok:
             continue
         coin, fs, circ, px = tok[cid]
+        t1 = time.time()
         evs = _ul_events(cid)
         if evs is None:
             fails += 1; tries[cid] = tries.get(cid, 0) + 1
@@ -2763,7 +2942,10 @@ def unlock_rule(state):
                 q.append(cid)
             else:
                 log("РАЗЛОК", f"{fs}: CoinMarketCap {UL_TRIES} раза не отдал расписание — до следующего обновления")
+            if _cb_note(u, "cmc", False, time.time() - t1, "РАЗЛОК", "CoinMarketCap"):
+                break
             continue
+        _cb_note(u, "cmc", True, 0, "РАЗЛОК", "CoinMarketCap")
         u["n_ev"] = u.get("n_ev", 0) + 1
         old = {k: c["T"] for k, c in sched.items() if c["cid"] == cid}
         for k in old:
@@ -2921,19 +3103,24 @@ def _iu_candidates(E, now, who="ins"):
 def _iu_price(E):
     """Тикер и цена токена проекта по coins.llama.fi: сначала адрес из metadata.token («сеть:адрес» или «coingecko:id»),
     не нашлось — id CoinGecko проекта (у токенов Sui с «::» в адресе и у части проектов адрес не находится).
-    (тикер, цена $) или None."""
+    (тикер, цена $); None — coins.llama.fi ответил, но цены этого токена у него нет; False — запрос не прошёл (сбой сети:
+    правило повторит проект, а не снимет его разлоки с расписания)."""
     keys = [(E.get("metadata") or {}).get("token"), f"coingecko:{E['gecko_id']}" if E.get("gecko_id") else None]
+    failed = False
     for key in dict.fromkeys(k for k in keys if k):
         j = http_json(IU_PRICE.format(urllib.parse.quote(str(key), safe=":")), 15)
         coins = j.get("coins") if isinstance(j, dict) else None
-        c = next(iter(coins.values()), None) if isinstance(coins, dict) and coins else None
+        if not isinstance(coins, dict):
+            failed = True
+            continue
+        c = next(iter(coins.values()), None) if coins else None
         try:
             sym, px = re.sub(r"[^A-Z0-9]", "", str(c["symbol"]).upper()), float(c["price"])
         except (KeyError, TypeError, ValueError):
             continue
         if sym and px > 0:
             return sym, px
-    return None
+    return False if failed else None
 
 
 def _iu_what(c):
@@ -2953,7 +3140,9 @@ def insider_unlock_rule(state):
     noncirculating и burned. → Тикер и цена токена по coins.llama.fi, бессрочный фьючерс Binance, цена фьючерса к цене
     DefiLlama 0,8–1,25. → Виртуальный шорт за 7 сут до разлока (бот опоздал — до 24 ч позже срока), выход через сутки после
     разлока, без тейка, стоп +50%, плечо ×1; в каждом журнале одна сделка на монету за 7 сут. Совместный вход — строкой
-    к сообщению 🔑. Перенос разлока до входа — вход по новой дате. Сообщения для чата."""
+    к сообщению 🔑. Перенос разлока до входа — вход по новой дате. Если coins.llama.fi не отдал тикер и цену (или Binance —
+    список контрактов), прежние записи расписания проекта остаются, а проект проверяется ещё раз в том же обновлении
+    (до 3 раз). Если DefiLlama или coins.llama.fi зависли, очередь расписаний ждёт (_cb_note). Сообщения для чата."""
     now = time.time(); u = state.setdefault("iu", {}); msgs = []
     sched = u.setdefault("sched", {}); done = u.setdefault("done", {}); listed = False
     if not u.get("queue") and now - u.get("list_t", 0) >= IU_EVERY and now >= u.get("next", 0):
@@ -2970,8 +3159,10 @@ def insider_unlock_rule(state):
                 log("РАЗЛОК ИНСАЙДЕРАМ", "DefiLlama не отдала список проектов с разлоками, повтор через 10 мин")
     q = u.get("queue") or []; tries = u.setdefault("tries", {}) if q else {}
     t0 = time.time(); n = fails = 0
-    while q and not listed and n < IU_BATCH and time.time() - t0 < IU_PASS_S and fails < 3:
+    while (q and not listed and now >= u.get("hold", 0)      # hold — пауза предохранителя: DefiLlama зависла (_cb_note)
+           and n < IU_BATCH and time.time() - t0 < IU_PASS_S and fails < 3):
         slug = q.pop(0); n += 1
+        t1 = time.time()
         E = _http_gz(IU_PROJ.format(urllib.parse.quote(slug)), 30)
         if not isinstance(E, dict):
             fails += 1; tries[slug] = tries.get(slug, 0) + 1
@@ -2979,26 +3170,46 @@ def insider_unlock_rule(state):
                 q.append(slug)
             else:
                 log("РАЗЛОК ИНСАЙДЕРАМ", f"{slug}: DefiLlama {IU_TRIES} раза не отдала расписание — до следующего обновления")
+            if _cb_note(u, "llama", False, time.time() - t1, "РАЗЛОК ИНСАЙДЕРАМ", "DefiLlama"):
+                break
             continue
+        _cb_note(u, "llama", True, 0, "РАЗЛОК ИНСАЙДЕРАМ", "DefiLlama")
         u["n_ok"] = u.get("n_ok", 0) + 1
         old = {k for k, c in sched.items() if c["slug"] == slug}
-        for k in old:
-            del sched[k]                                     # расписание проекта — свежее: разлок могли перенести
         try:
             cands = ([dict(c, j="IU") for c in _iu_candidates(E, now)]
                      + [dict(c, j="IUA") for c in _iu_candidates(E, now, "all")])
         except Exception as e:                               # неожиданная структура файла — проект пропускается до завтра
             log("РАЗЛОК ИНСАЙДЕРАМ", f"{slug}: не разобрать расписание DefiLlama ({e!r}) — до следующего обновления")
-            continue
+            continue                                         # (прежние записи остаются: без обновления устареют через 36 ч)
+        fresh = {(c["j"], int(c["T"] // 86400)) for c in cands}
+        for k in [k for k in old if (sched[k].get("j", "IU"), int(sched[k]["T"] // 86400)) not in fresh]:
+            del sched[k]                                     # в свежем расписании этого разлока уже нет — его перенесли
         if not cands:
             continue
         trader.contract("BTC")
-        if not trader._contracts:                            # Binance не отдал список контрактов — проект ещё раз в этом
-            fails += 1; tries[slug] = tries.get(slug, 0) + 1   # обновлении, не больше 3 раз
+        t1 = time.time()
+        info = _iu_price(E) if trader._contracts else False
+        hung = bool(trader._contracts) and _cb_note(u, "coins", info is not False, time.time() - t1, "РАЗЛОК ИНСАЙДЕРАМ",
+                                                    "coins.llama.fi")
+        kept = [k for k in old if k in sched]
+        if info is False or (not info and kept):
+            # Binance не отдал список контрактов или coins.llama.fi — тикер и цену токена. Прежние записи расписания проекта
+            # (их разлоки есть и в свежем файле) остаются: раньше они снимались до запроса цены, и один сбой coins.llama.fi
+            # откладывал вход до следующего суточного обновления (до 24 ч) или терял его. Проект — ещё раз в этом
+            # обновлении, не больше 3 раз
+            fails += 1; tries[slug] = tries.get(slug, 0) + 1
             if tries[slug] < IU_TRIES:
-                q.append(slug)
+                q.append(slug); u["n_ok"] -= 1               # проект ещё вернётся — в итоге обновления считается один раз
+            elif trader._contracts:
+                log("РАЗЛОК ИНСАЙДЕРАМ", f"{slug}: разлок ≥ {IU_MIN:g}% есть, но coins.llama.fi {IU_TRIES} раза не отдал тикер "
+                                         "и цену токена — до следующего обновления"
+                                         + (f"; прежние записи расписания ({len(kept)}) остаются" if kept else ""))
+            if hung:
+                break
             continue
-        info = _iu_price(E)
+        for k in kept:
+            del sched[k]                                     # расписание проекта — свежее: записи ниже заменяют прежние
         if not info:
             log("РАЗЛОК ИНСАЙДЕРАМ", f"{slug}: разлок ≥ {IU_MIN:g}% есть, но coins.llama.fi не отдал тикер и цену токена — "
                                      "до следующего обновления")
@@ -4325,7 +4536,8 @@ def signal_text(c):
 
 def followups(state, dry):
     now = time.time()
-    for a in state["alerts"]:
+
+    def report(a):
         for key, hours in (("fu4", 4), ("fu24", 24)):
             if a.get(key) or now - a["ts"] < hours * 3600:
                 continue
@@ -4337,6 +4549,13 @@ def followups(state, dry):
             mark = "✅" if ch < 0 else "❌"
             broadcast(state, f"{mark} {a['sym']}: через {hours} ч {ch:+.1f}% "
                              f"(вход {fmt_price(a['price'])} → {fmt_price(pc['price'])})", dry)
+    for a in state["alerts"]:
+        try:                                                 # каждый сигнал — отдельно: ошибка на данных одной монеты (свеча
+            report(a)                                        # с нулём у запасной биржи и т. п.) раньше срывала отчёты по всем
+        except Exception as e:                               # остальным и чистку старых сигналов; в журнал — раз на сигнал
+            if not a.get("fu_err"):
+                a["fu_err"] = 1
+                log(f"ошибка отчёта через 4 и 24 ч по {a.get('sym')}:", repr(e), "— остальные сигналы идут дальше")
     state["alerts"] = [a for a in state["alerts"] if now - a["ts"] < 72 * 3600]
 
 
@@ -4357,6 +4576,8 @@ def chng_recent(sym, posts, now, hours=CH_CONFIRM_H):
             ch = float(row[3])
         except (TypeError, ValueError):
             continue
+        if not math.isfinite(ch):                            # «nan» и «inf» float() принимает: nan закрывал собой настоящие
+            continue                                         # значения и сам проходил как подтверждение (nan < 1 — ложь)
         if best is None or ch > best[0]:
             best = (ch, q["ts"])
     return best
@@ -5141,16 +5362,31 @@ def scan(state, dry):
     now = time.time()
     cands = []
     long_runs = [sym for sym, r in runs.items() if r["run_h"] >= MIN_RUN_H]
+    bad_pc, bad_fd = {}, {}                                 # монета → ошибка на её данных о цене и о фандинге в этом проходе
+
+    def safe(fn, bad):
+        # Ошибка на данных одной монеты (например, свеча с low = 0 у запасной биржи → деление на ноль в _structure) раньше
+        # срывала весь проход: ни одно правило не работало, пока монета висела в канале. Теперь пропускается только она
+        def run(sym):
+            try:
+                return fn(sym)
+            except Exception as e:
+                bad[sym] = repr(e)
+                return None
+        return run
     with ThreadPoolExecutor(8) as ex:                       # цены и фандинг параллельно — проход короче, вход раньше
-        pcs = dict(zip(long_runs, ex.map(price_and_change, long_runs)))
-        fds = dict(zip(long_runs, ex.map(funding, long_runs)))
-    for sym, r in runs.items():
+        pcs = dict(zip(long_runs, ex.map(safe(price_and_change, bad_pc), long_runs)))
+        fds = dict(zip(long_runs, ex.map(safe(funding, bad_fd), long_runs)))
+
+    def one_coin(sym, r):                                   # шаг по одной монете; об ошибке — не больше строки за проход
         if r["run_h"] < MIN_RUN_H:
-            continue
+            return
         pc = pcs.get(sym)
         if not pc:
-            log("нет цены для", sym)
-            continue
+            log("нет цены для", sym, *([f"— ошибка на данных монеты: {bad_pc[sym]}"] if sym in bad_pc else []))
+            return
+        if sym in bad_fd:
+            log("нет фандинга для", sym, f"— ошибка на данных монеты: {bad_fd[sym]}")
         c = {"sym": sym, "run_h": r["run_h"], "capped": r["capped"], "info": r["info"], "funding": fds.get(sym), **pc}
         cands.append(c)
         recent = [a for a in state["alerts"] if a["sym"] == sym and now - a["ts"] < COOLDOWN_H * 3600]
@@ -5192,6 +5428,12 @@ def scan(state, dry):
                 vmsg = f"{vmsg}\n{cmsg}" if vmsg else cmsg
             if vmsg:
                 log(vmsg); broadcast(state, vmsg, dry)
+    for sym, r in runs.items():
+        try:
+            one_coin(sym, r)
+        except Exception as e:                              # ошибка в самом шаге — тоже только эта монета, правила ниже идут
+            if sym not in bad_fd:
+                log(f"ошибка на монете {sym} — пропущена в этом проходе:", repr(e))
     try:
         for msg in new_rules(state, posts):
             log(msg.replace("\n", " | ")); broadcast(state, msg, dry)

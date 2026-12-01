@@ -32,7 +32,7 @@ def main():
           f"{sum(1 for p in posts if p['rows_all'])}")
     hits = []
     scanner._fut_sym = lambda c: c
-    scanner._closed_15m = lambda s, T, n=99: None
+    scanner._closed_15m = lambda s, T, n=99: []        # пустой ответ, а не None: None теперь — сбой Binance с повтором (s300)
     scanner.log = lambda *a, **k: hits.append((NOW[0], " ".join(str(x) for x in a)))
     real_time = time.time
     for T in range(T0, T1, 900):
