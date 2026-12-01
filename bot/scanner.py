@@ -3093,10 +3093,17 @@ WD_CMC = ("https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing?star
 WD_CG = "https://api.coingecko.com/api/v3/coins/list?include_platform=true"
 WD_MIN, WD_GAP_H, WD_CALM, WD_PX = 0.005, 48, 0.05, (0.8, 1.25)  # завод ≥ 0,5% монет в обращении; первый у монеты за 48 ч;
                                                                  # фьючерс за сутки до входа ±5%; цена фьючерса к цене CMC
-WD_EVERY, WD_LIST_EVERY, WD_CONF = 120, 86400, 3   # блоки — раз в 2 мин; список токенов — раз в сутки; 3 блока на перестройку
+WD_EVERY, WD_LIST_EVERY, WD_CONF = 120, 86400, 8   # блоки — раз в 2 мин; список токенов — раз в сутки; отставание 8 блоков:
+                                                    # номер блока и переводы могут прийти от разных узлов, и узел, отставший
+                                                    # на несколько блоков, молча отдал бы неполный кусок (было 3 — только на
+                                                    # перестройку цепи; вход всё равно не раньше чем через 15 мин после блока)
 WD_STEP, WD_BACK, WD_LATE = 300, 1200, 1800        # запрос — до 300 блоков (1 ч); догоняем не больше 1200 блоков (4 ч);
                                                     # вход — не позже 30 мин после закрытия свечи входа
-WD_DEC_BATCH, WD_RPC_S = 20, 30                    # знаков после запятой — до 20 токенов за проход; на один вызов узлов — до 30 с
+WD_DEC_BATCH, WD_RPC_S = 20, 30                    # знаков после запятой — до 20 токенов за проход; на вызов узлов — около 30 с
+WD_DEC_TRIES = 5                                    # столько раз подряд узлы отвечают на decimals() токена непонятной
+                                                    # ошибкой — и токен ждёт суточной перепроверки, чтобы не держать очередь
+WD_SHRINK = 0.7                                     # новый список токенов короче 70% прежнего — похоже на неполный ответ
+                                                    # CoinMarketCap или CoinGecko: остаётся прежний список
 WD_ZERO = "0x" + "0" * 40
 WD_LOW, WD_LOW_BLK, WD_LOW_RE = 500, 5000, 7 * 86400   # сторож: за сутки UTC (просмотрено ≥ 5000 блоков) меньше 500 переводов
                                                     # токенов списка на адреса Binance (обычно 5–6 тыс.) — похоже, Binance сменил
@@ -3108,6 +3115,9 @@ WDS_HOT0 = "8DfHuYFv7VQ6wgcGtVDN2vtFn5ezF52hHNtPWYcqm8hU"    # горячий к
 WDS_EVERY, WDS_HOT_EVERY, WDS_JUMP = 120, 86400, 0.002     # остатки — раз в 2 мин; адрес — раз в сутки; скачок ≥ 0,2% обращения
 WDS_TX, WDS_ACC_BATCH, WDS_RPC_S = 6, 10, 25               # расшифровок операций — до 6 за проход (узел режет частые
                                                             # getTransaction); счета — до 10 за проход; Solana — до 25 с
+WDS_SIGS, WDS_TRIES = 100, 5                                # операций счёта в одном запросе (столько же запросов за проход,
+                                                            # сколько расшифровок, — до WDS_TX); после 5 сбоев подряд по счёту
+                                                            # одной монеты она ждёт суточной перепроверки
 WDV_LAM, WDV_K = 0.05, 700                         # 🐋ᵛ: завод ≥ 5% среднесуточного оборота фьючерса за 7 сут (research/s213);
                                                     # 15-мин свечей в запросе входа — 7 сут + запас на опоздание (вес 5)
 _wd_lab = {"mtime": None, "cex": {}, "bin": []}
@@ -3137,23 +3147,29 @@ def _wd_labels():
 
 
 def _wd_rpc(method, params, timeout=20):
-    """JSON-RPC Ethereum: узлы WD_RPC по очереди, пока не ответит один (не дольше WD_RPC_S на вызов).
-    (результат, None) или (None, ошибка): «rpc: …» — хотя бы один узел ответил ошибкой (например, откат вызова), иначе
-    «net: …» — ни один не ответил."""
+    """JSON-RPC Ethereum: узлы WD_RPC по очереди, пока не ответит один. На весь вызов — около WD_RPC_S: следующему узлу
+    достаётся остаток этого времени (не меньше 5 с) — раньше после двух узлов, промолчавших по 20 с, до третьего очередь
+    не доходила. (результат, None) или (None, ошибка): «revert: …» — узел ответил откатом вызова (ответ окончательный:
+    у контракта нет такой функции — остальные узлы не спрашиваем); «rpc: …» — хотя бы один узел ответил другой ошибкой
+    (лимит запросов, внутренняя ошибка узла); «net: …» — ни один не ответил."""
     rpc_err = net_err = None; t0 = time.time()
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     for url in WD_RPC:
-        if time.time() - t0 > WD_RPC_S:
+        left = WD_RPC_S - (time.time() - t0)
+        if left < 0:
             break
         host = urllib.parse.urlsplit(url).hostname
         try:
-            j = json.loads(http(url, data=body, timeout=timeout, ctype="application/json"))
+            j = json.loads(http(url, data=body, timeout=min(timeout, max(5, left)), ctype="application/json"))
         except Exception as e:
             net_err = net_err or f"net: {host}: {e!r}"[:160]
             continue
         if isinstance(j, dict) and j.get("result") is not None:
             return j["result"], None
-        rpc_err = rpc_err or f"rpc: {host}: {str(j.get('error') if isinstance(j, dict) else j)}"[:160]
+        e = j.get("error") if isinstance(j, dict) else j
+        if method == "eth_call" and isinstance(e, dict) and (e.get("code") == 3 or "revert" in str(e).lower()):
+            return None, f"revert: {host}: {e}"[:160]
+        rpc_err = rpc_err or f"rpc: {host}: {e}"[:160]
     return None, rpc_err or net_err or "net: узлы не опрошены"
 
 
@@ -3227,12 +3243,15 @@ def _wds_bnet(j):
     return out
 
 
-def _wds_map(cmc, cg, px, bnet=None):
+def _wds_map(cmc, cg, px, bnet=None, eth=()):
     """Родные токены Solana у фьючерсов Binance для 🐋⁺ (как набор research/s221): монета CMC — как у _wd_map (тот же тикер,
     цена 0,8–1,25 от фьючерса, наибольшая капитализация). Адрес в Solana — из сетей ввода Binance (bnet: {монета: адрес};
     так находятся и монеты, у которых основная сеть CMC — BNB, а id CoinGecko не совпадает со slug CMC: HOLO, HOME), иначе
     основная платформа CMC, если это Solana, иначе монета CoinGecko с тем же id, что slug CMC, или единственная с тем же
     названием. Монета CoinGecko с этим адресом не должна иметь адреса в Ethereum: заводы таких токенов видит 🐋.
+    eth — фьючерсы из списка Ethereum (_wd_map): их в списке Solana быть не должно. «Есть адрес в Ethereum» выше судится
+    по адресу в Solana, а не по монете: если CoinGecko не знает адреса, который дали Binance или CMC, монета с ERC-20
+    считалась родной для Solana, попадала в оба списка и могла дать 🐋⁺ два входа за 48 ч — по одному на сеть.
     → {адрес монеты в Solana: [фьючерс, монета, монет в обращении по CMC, id CMC]}"""
     by, gid, gname, gmint = {}, {}, {}, {}
     for c in cmc:
@@ -3251,7 +3270,7 @@ def _wds_map(cmc, cg, px, bnet=None):
     out = {}
     for fs, p in px.items():
         coin, mult = _wd_base(fs)
-        if coin in BL_SKIP or fs in BL_SKIP or p <= 0:
+        if coin in BL_SKIP or fs in BL_SKIP or p <= 0 or fs in eth:
             continue
         best = None
         for c in by.get(coin, []):
@@ -3290,17 +3309,23 @@ def _wds_map(cmc, cg, px, bnet=None):
 def _wd_refresh(w, now):
     """Раз в сутки — список токенов (_wd_map, _wds_map), по одному запросу за проход: CMC (одна-две страницы по 5000 монет),
     CoinGecko (монеты с адресами контрактов), сети ввода Binance (для 🐋⁺; сбой — без них), цены фьючерсов Binance.
-    Сбой — повтор через 10 мин, строка в журнал не чаще раза в 6 ч."""
+    Сбой — повтор через 10 мин, строка в журнал не чаще раза в 6 ч. Новый список заметно короче прежнего (меньше WD_SHRINK) —
+    похоже на неполный ответ CoinMarketCap или CoinGecko: остаётся прежний список, повтор через 3 ч (раньше любой ответ
+    хотя бы с одним токеном заменял список на сутки). Список не обновлялся больше двух суток — строка раз в сутки."""
     t = _wd_tmp
+    if w.get("tok") and now - w.get("tok_t", now) > 2 * 86400 and now - w.get("tok_old", 0) >= 86400:
+        w["tok_old"] = now
+        log("ЗАВОДЫ", f"список токенов не обновлялся {(now - w['tok_t']) / 86400:.1f} сут — работаю по прежнему: монеты "
+                      "в обращении в нём устарели, новых фьючерсов нет")
     sol_ready = "tok_t" in (w.get("sol") or {})             # 🐋⁺: после выкладки список Solana собирается сразу
     if not t and ((sol_ready and now - w.get("tok_t", 0) < WD_LIST_EVERY) or now < w.get("tok_next", 0)):
         return
 
-    def fail(why):
-        _wd_tmp.clear(); w["tok_next"] = now + 600
+    def fail(why, wait=600):
+        _wd_tmp.clear(); w["tok_next"] = now + wait
         if now - w.get("tok_err", 0) >= 6 * 3600:
             w["tok_err"] = now
-            log("ЗАВОДЫ", f"список токенов не обновлён: {why}; повтор через 10 мин")
+            log("ЗАВОДЫ", f"список токенов не обновлён: {why}; повтор через {wait // 60} мин")
 
     def cmc_rows(start):
         """Страница списка CMC — только нужные поля (между проходами список держится в памяти)."""
@@ -3360,49 +3385,88 @@ def _wd_refresh(w, now):
         except (KeyError, TypeError, ValueError):
             continue
     tok = _wd_map(t["cmc"], t["cg"], px)
-    tsol = _wds_map(t["cmc"], t["cg"], px, t.get("bnet"))
+    tsol = _wds_map(t["cmc"], t["cg"], px, t.get("bnet"), {v[0] for v in tok.values()})
     _wd_tmp.clear()
     if not tok:
         return fail("ни одного токена Ethereum с фьючерсом Binance")
     old = set(w.get("tok") or {})
+    if len(tok) < WD_SHRINK * len(old):
+        return fail(f"в новом списке токенов Ethereum {len(tok)} вместо {len(old)} — похоже на неполный ответ CoinMarketCap "
+                    "или CoinGecko, оставлен прежний список", 3 * 3600)
     new = sorted(tok[a][0] for a in tok if a not in old)
     w.update(tok=tok, tok_t=now)
     log("ЗАВОДЫ", f"список токенов Ethereum с фьючерсом Binance обновлён: {len(tok)}"
         + (f"; новые: {', '.join(new[:30])}" if old and new else ""))
     s = w.setdefault("sol", {})
     s["tok_t"] = now
-    if tsol:                                                 # 🐋⁺: родные токены Solana; пустой список — оставляем прежний
+    if tsol and len(tsol) >= WD_SHRINK * len(s.get("tok") or {}):   # 🐋⁺: родные токены Solana
         s["tok"] = tsol
         log("ЗАВОДЫ", f"список родных токенов Solana с фьючерсом Binance (🐋⁺) обновлён: {len(tsol)}")
+    elif s.get("tok"):                                       # пустой или заметно короче прежнего — оставляем прежний
+        log("ЗАВОДЫ", f"в новом списке родных токенов Solana {len(tsol)} вместо {len(s['tok'])} — оставлен прежний список")
 
 
-def _wd_decimals(w):
-    """Знаки после запятой у токенов (eth_call decimals(), не меняются): до WD_DEC_BATCH новых за проход.
-    Токен без decimals() (узел ответил ошибкой или пустым ответом) — −1, такие не смотрим."""
-    dec = w.setdefault("dec", {})
-    for a in [a for a in w.get("tok") or {} if a not in dec][:WD_DEC_BATCH]:
+def _wd_decimals(w, now=None):
+    """Знаки после запятой у токенов (eth_call decimals(), не меняются): до WD_DEC_BATCH токенов за проход.
+    −1 (переводы токена не смотрим) — только если функции decimals() у контракта нет: узел ответил откатом вызова или пустым
+    ответом. Раньше −1 ставила любая ошибка узла (лимит запросов, внутренняя ошибка) — навсегда и без строки в журнале:
+    токен молча выпадал из наблюдения. Теперь такая ошибка и молчание узлов — повтор после паузы (пауза «dec» своя: опрос
+    блоков она не задерживает, а удачный опрос блоков её не отменяет). Токен, по которому узлы WD_DEC_TRIES раз подряд
+    ответили непонятной ошибкой, получает −1, чтобы не держать очередь (в очереди такие идут последними). О каждом −1 —
+    строка в журнал. Раз в сутки токены с −1 проверяются заново: w["dec_re"] — очередь перепроверки."""
+    now = now or time.time()
+    dec, tok, bad = w.setdefault("dec", {}), w.get("tok") or {}, w.setdefault("dec_bad", {})
+    if now - w.get("dec_t", 0) >= WD_LIST_EVERY:            # раз в сутки (и сразу после выкладки) — перепроверка токенов с −1
+        w["dec_t"] = now
+        w["dec_re"] = [a for a in tok if dec.get(a, 0) < 0]
+        for a in [a for a in bad if a not in tok]:
+            del bad[a]
+        if w["dec_re"]:
+            log("ЗАВОДЫ", f"перепроверка токенов с −1 (нет decimals(), их переводы не смотрю): {len(w['dec_re'])} — "
+                + ", ".join(sorted(tok[a][0] for a in w["dec_re"])[:30]))
+    if now < w.get("dec_next", 0):
+        return
+    redo = [a for a in w.get("dec_re") or [] if a in tok and dec.get(a, 0) < 0]
+    for a in sorted([a for a in tok if a not in dec] + redo, key=lambda a: bad.get(a, 0))[:WD_DEC_BATCH]:
         r, err = _wd_rpc("eth_call", [{"to": a, "data": "0x313ce567"}, "latest"], 15)
         try:
             d = int(r, 16) if isinstance(r, str) and len(r) > 2 else None
         except ValueError:
             d = None
+        fs, again, off = tok[a][0], a in dec, None          # again — перепроверка токена с −1; off — почему токен без знаков
         if d is not None and 0 <= d <= 36:
             dec[a] = d
-        elif r is not None or (err or "").startswith("rpc:"):
+            if again:
+                log("ЗАВОДЫ", f"{fs}: токен {a[:10]}… теперь отвечает на decimals() ({d}) — его переводы снова в наблюдении")
+        elif r is not None or (err or "").startswith("revert:"):
+            off = f"функции decimals() нет ({err or 'ответ узла ' + str(r)[:20]})"
+        else:                                                # узлы молчат или ответили не о токене — повтор после паузы
+            bad[a] = bad.get(a, 0) + 1
+            if bad[a] >= WD_DEC_TRIES and (err or "").startswith("rpc:"):
+                off = f"узлы {bad[a]} раз подряд ответили ошибкой ({err})"
+            else:
+                _wd_err(w, now, f"узлы Ethereum не ответили на decimals() токена {fs} ({err})", "dec")
+                return
+        bad.pop(a, None)
+        if again:
+            w["dec_re"].remove(a)
+        elif off:
             dec[a] = -1
-        else:
-            _wd_err(w, time.time(), f"узлы Ethereum не ответили на decimals() ({err})")
-            break                                            # узлы не ответили — после паузы
+            log("ЗАВОДЫ", f"{fs}: токен {a[:10]}… без знаков после запятой — {off}; его переводы не смотрю, перепроверка "
+                          "раз в сутки")
+    w.pop("dec_wait", None); w.pop("dec_next", None)        # очередь пройдена без сбоев — паузы нет
 
 
-def _wd_err(w, now, why):
+def _wd_err(w, now, why, k="rpc"):
     """Сбой узлов Ethereum: строка в журнал не чаще раза в час; пауза до следующей попытки растёт 2 → 4 → … → 30 мин,
-    чтобы при обрыве сети проходы бота не удлинялись каждые 2 мин."""
-    w["rpc_wait"] = min(1800, max(WD_EVERY, w.get("rpc_wait", WD_EVERY // 2) * 2))
-    w["rpc_next"] = now + w["rpc_wait"]
-    if now - w.get("err", 0) >= 3600:
-        w["err"] = now
-        log("ЗАВОДЫ", why + f" — повтор через {w['rpc_wait'] // 60} мин")
+    чтобы при обрыве сети проходы бота не удлинялись каждые 2 мин. k — чья пауза: «rpc» — опрос блоков, «dec» — знаки
+    после запятой (_wd_decimals)."""
+    w[k + "_wait"] = min(1800, max(WD_EVERY, w.get(k + "_wait", WD_EVERY // 2) * 2))
+    w[k + "_next"] = now + w[k + "_wait"]
+    e = "err" if k == "rpc" else k + "_err"
+    if now - w.get(e, 0) >= 3600:
+        w[e] = now
+        log("ЗАВОДЫ", why + f" — повтор через {w[k + '_wait'] // 60} мин")
 
 
 def _wd_block_time(x, cache):
@@ -3422,26 +3486,35 @@ def _wd_block_time(x, cache):
     return cache[b]
 
 
-def _wd_event(w, lab, tok, dec, x, cache):
-    """Перевод токена на адрес Binance → событие, если: отправитель не биржа и не чеканка, сумма ≥ 0,5% монет в обращении
-    и у монеты не было события 48 ч. Событие ждёт входа в w["pend"]."""
+def _wd_big(lab, tok, dec, x):
+    """Перевод токена на адрес Binance, похожий на завод: отправитель не биржа и не чеканка, сумма ≥ 0,5% монет в обращении.
+    → (запись токена, монет, доля обращения, отправитель, получатель) или None."""
     try:
         a = str(x["address"]).lower()
         frm, to = ("0x" + str(x["topics"][i])[-40:].lower() for i in (1, 2))
         data = str(x.get("data") or "0x")
         amt = int(data, 16) if data not in ("0x", "") else 0
     except (KeyError, IndexError, TypeError, ValueError):
-        return
+        return None
     t, d = tok.get(a), dec.get(a, -1)
     if not t or d < 0 or to not in lab["cex"] or frm in lab["cex"] or frm == WD_ZERO:
-        return                                               # перекладка с биржи, чеканка
+        return None                                          # перекладка с биржи, чеканка
     n = amt / 10 ** d; share = n / t[2]
-    if share < WD_MIN:
+    return (t, n, share, frm, to) if share >= WD_MIN else None
+
+
+def _wd_event(w, lab, tok, dec, x, cache):
+    """Перевод токена на адрес Binance → событие, если: отправитель не биржа и не чеканка, сумма ≥ 0,5% монет в обращении
+    и у монеты не было события 48 ч. Событие ждёт входа в w["pend"]. → False, если узлы не отдали время блока: перевод
+    не обработан (_wd_poll проверяет время блоков заранее и такой кусок блоков повторяет)."""
+    big = _wd_big(lab, tok, dec, x)
+    if not big:
         return
+    t, n, share, frm, to = big
     fs, coin = t[0], t[1]
     ts = _wd_block_time(x, cache)
     if not ts:
-        return log("ЗАВОДЫ", f"{fs}: перевод {share * 100:.2f}% монет в обращении, но узлы не отдали время блока — пропуск")
+        return False
     tx = str(x.get("transactionHash") or "")
     what = (f"{fs}: {f'{n:,.0f}'.replace(',', ' ')} {coin} ({share * 100:.2f}% монет в обращении) на "
             f"{lab['cex'][to][1] or 'Binance'} с {frm[:10]}…, tx {tx[:12]}…, блок "
@@ -3458,7 +3531,9 @@ def _wd_event(w, lab, tok, dec, x, cache):
 
 def _wd_poll(w, lab, tok, now):
     """Новые блоки Ethereum (с отставанием WD_CONF): переводы токенов из списка на адреса Binance, кусками до WD_STEP блоков,
-    не больше 25 с за проход; догоняем не больше WD_BACK блоков."""
+    не больше 25 с за проход; догоняем не больше WD_BACK блоков. Кусок отмечается просмотренным, только когда у всех его
+    заводов ≥ 0,5% известно время блока: если в логе времени нет, а узлы его не отдали, кусок повторяется после паузы
+    (раньше такой завод пропускался со строкой в журнале, а блоки считались просмотренными)."""
     head, err = _wd_rpc("eth_blockNumber", [], 10)
     try:
         head = int(head, 16) - WD_CONF
@@ -3485,11 +3560,15 @@ def _wd_poll(w, lab, tok, now):
             logs.sort(key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16)))
         except (KeyError, TypeError, ValueError):
             pass
+        logs = [x for x in logs if isinstance(x, dict) and not x.get("removed")]
+        for x in logs:                                       # время блока нужно только заводам ≥ 0,5% — их единицы
+            if _wd_big(lab, tok, dec, x) and not _wd_block_time(x, cache):
+                return _wd_err(w, now, f"узлы Ethereum не отдали время блока с переводом ≥ {WD_MIN * 100:g}% монет "
+                                       f"в обращении — блоки {frm}–{to} остаются непросмотренными")
         n_dep = 0
         for x in logs:
-            if isinstance(x, dict) and not x.get("removed"):
-                _wd_event(w, lab, tok, dec, x, cache)
-                n_dep += _wd_is_dep(lab, x)
+            _wd_event(w, lab, tok, dec, x, cache)
+            n_dep += _wd_is_dep(lab, x)
         _wd_count(w, now, n_dep, to - frm + 1)
         w["block"] = to; frm = to + 1
     w.pop("rpc_wait", None); w.pop("rpc_next", None)        # узлы ответили — паузы нет
@@ -3522,7 +3601,8 @@ def _wd_count(w, now, n, blk):
 def _wd_watch(w, now):
     """Сторож меток (research/s242): раз в сутки — строка «ЗАВОДЫ» со счётом прошлых суток. Если блоков просмотрено
     ≥ WD_LOW_BLK, а переводов на адреса Binance меньше WD_LOW, — Binance, похоже, сменил адрес сметания: строка
-    и сообщение в чат (не чаще раза в WD_LOW_RE), потому что 🐋 и 🐋ᵛ тогда не видят заводов."""
+    и сообщение в чат (не чаще раза в WD_LOW_RE), потому что 🐋, его двойники 🐋ᵛ и 🐋⁸ и дубль 🐋⁺ (его часть в Ethereum)
+    тогда не видят заводов."""
     c = w.pop("cnt_prev", None)
     if not isinstance(c, dict):
         return []
@@ -3534,8 +3614,8 @@ def _wd_watch(w, now):
         return []
     w["low_said"] = now
     return [f"⚠️ 🐋 За {c.get('d')} на адреса Binance из меток пришло {n} переводов токенов списка (обычно 5–6 тыс. в сутки). "
-            f"Похоже, Binance сменил адрес, куда сметает пополнения: журналы 🐋 и 🐋ᵛ сейчас не видят заводов, пока не "
-            f"обновлены метки bot/cex_labels.tsv."]
+            f"Похоже, Binance сменил адрес, куда сметает пополнения: журналы 🐋, 🐋ᵛ, 🐋⁸ и 🐋⁺ (заводы в Ethereum) сейчас "
+            f"не видят заводов, пока не обновлены метки bot/cex_labels.tsv."]
 
 
 def _wd_usd(x):
@@ -3561,6 +3641,13 @@ def _wdv_lambda(k, n, fs):
     return (usd / vbar, usd, vbar) if vbar > 0 and usd > 0 else None
 
 
+def _wd_young(fs, te):
+    """Сколько часов от запуска фьючерса до свечи входа te, если меньше суток (тогда входа нет), иначе None. Только
+    по уже загруженному списку контрактов, без запроса к Binance: это проверка до запроса свечей."""
+    on = (trader._contracts.get(f"{fs}USDT") or {}).get("onboard") or 0
+    return (te - on) / 3600 if on and te - on < 86400 else None
+
+
 def _wd_enter(state, w, now):
     """Вход по событиям w["pend"]: в момент закрытия свечи входа (опоздание — до WD_LATE). Фьючерс за 24 ч до входа
     (закрытие свечи входа к закрытию свечи сутками раньше) ±5% и торгуется больше суток → виртуальный шорт 🐋. Двойник 🐋ᵛ
@@ -3574,6 +3661,11 @@ def _wd_enter(state, w, now):
             del pend[fs]
             log("ЗАВОДЫ", p["what"] + f" — вход опоздал больше чем на {WD_LATE // 60} мин (бот не работал или Binance не отдал "
                                       "свечи), сделки нет")
+            continue
+        h = _wd_young(fs, p["te"])                           # до запроса свечей: у фьючерса моложе суток свечей за сутки нет,
+        if h is not None:                                    # и раньше событие полчаса ждало их и уходило как «вход опоздал»
+            del pend[fs]
+            log("ЗАВОДЫ", p["what"] + f" — фьючерс запущен {h:.0f} ч назад, моложе суток, сделки нет")
             continue
         k = _closed_15m(fs, p["te"], WDV_K)                  # 7 сут свечей — для 🐋ᵛ, последние сутки — для 🐋
         if not k or len(k) < 97 or int(k[-97][0]) // 1000 + 900 != p["te"] - 86400:
@@ -3628,32 +3720,41 @@ def _wd_enter(state, w, now):
 
 def _wds_rpc(s, method, params, timeout=20):
     """JSON-RPC Solana: узлы WDS_RPC по очереди, начиная со следующего за прошлым ответившим. (результат, None) или
-    (None, ошибка). Ответ 429 (узел режет частые запросы) — тоже ошибка, без пауз внутри прохода: повтор — в следующем.
-    Результат null (операции ещё нет) — (None, None)."""
+    (None, ошибка): «rpc: …» — узел ответил, что неверен сам запрос (код −32602: например, адрес из списка — не монета),
+    повторять его бесполезно; «net: …» — узлы не ответили или ответили другой ошибкой (обрыв, 429 — узел режет частые
+    запросы, сбой узла) — без пауз внутри прохода: повтор — в следующем. Результат null (операции ещё нет) — (None, None)."""
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-    err, i0 = None, int(s.get("rpc_i", 0))
+    rpc_err = net_err = None; i0 = int(s.get("rpc_i", 0))
     for k in range(len(WDS_RPC)):
         url = WDS_RPC[(i0 + k) % len(WDS_RPC)]
         host = urllib.parse.urlsplit(url).hostname
         try:
             j = json.loads(http(url, data=body, timeout=timeout, ctype="application/json"))
         except Exception as e:
-            err = err or f"{host}: {e!r}"[:160]
+            net_err = net_err or f"net: {host}: {e!r}"[:160]
             continue
         if isinstance(j, dict) and "result" in j:
             s["rpc_i"] = (i0 + k + 1) % len(WDS_RPC)
             return j["result"], None
-        err = err or f"{host}: {str(j.get('error') if isinstance(j, dict) else j)}"[:160]
-    return None, err or "узлы не опрошены"
+        e = j.get("error") if isinstance(j, dict) else j
+        if isinstance(e, dict) and e.get("code") == -32602:
+            rpc_err = rpc_err or f"rpc: {host}: {e}"[:160]
+        else:
+            net_err = net_err or f"net: {host}: {e}"[:160]
+    return None, rpc_err or net_err or "net: узлы не опрошены"
 
 
-def _wds_err(s, now, why):
-    """Сбой узлов Solana: пауза 2 → 4 → … → 30 мин, строка «ЗАВОДЫ» не чаще раза в час (как у Ethereum)."""
-    s["rpc_wait"] = min(1800, max(WDS_EVERY, s.get("rpc_wait", WDS_EVERY // 2) * 2))
-    s["rpc_next"] = now + s["rpc_wait"]
-    if now - s.get("err", 0) >= 3600:
-        s["err"] = now
-        log("ЗАВОДЫ", f"Solana: {why} — повтор через {s['rpc_wait'] // 60} мин")
+def _wds_err(s, now, why, k="rpc"):
+    """Сбой узлов Solana: пауза 2 → 4 → … → 30 мин, строка «ЗАВОДЫ» не чаще раза в час (как у Ethereum). k — чья пауза:
+    «rpc» — опрос остатков (не отвечает самый лёгкий запрос — до конца паузы узлы не трогаем вовсе); «cand» — операции
+    счетов и их расшифровка; «acc» — адрес кошелька и счета по монетам. У каждого дела пауза своя: раньше отказ узла
+    расшифровать операцию (429 на getTransaction) или счёт одной монеты останавливали и опрос остатков."""
+    s[k + "_wait"] = min(1800, max(WDS_EVERY, s.get(k + "_wait", WDS_EVERY // 2) * 2))
+    s[k + "_next"] = now + s[k + "_wait"]
+    e = "err" if k == "rpc" else k + "_err"
+    if now - s.get(e, 0) >= 3600:
+        s[e] = now
+        log("ЗАВОДЫ", f"Solana: {why} — повтор через {s[k + '_wait'] // 60} мин")
 
 
 def _wds_amount(b):
@@ -3717,18 +3818,27 @@ def _wds_check(s, mint, sig, tx):
 def _wds_hot(s, now):
     """Раз в сутки — адрес горячего кошелька Binance в Solana: владелец, чей остаток растёт в последних сметаниях,
     подписанных плательщиком WDS_PAYER (10 последних операций, до 3 расшифровок). Сменился (так было после взлома в 10.2026,
-    s220) — счета и остатки собираются заново. Сбой — прежний адрес (при первом запуске — WDS_HOT0), повтор через час.
-    → False, если узлы не ответили."""
+    s220) — счета и остатки собираются заново. Сменить адрес могут только два согласных голоса: раньше хватало одного, и
+    если две операции из трёх узел не отдал, а в третьей остаток вырос у другого владельца, кошелёк «менялся» на сутки —
+    счета и остатки сбрасывались, и 🐋⁺ не видел сметаний в Solana. После смены и при одиноком голосе за другой адрес —
+    новая сверка через час, а не через сутки. Сбой — прежний адрес (при первом запуске — WDS_HOT0), повтор через час.
+    Плательщик давно ничего не подписывал — строка в журнал: Binance мог сменить и его. → False, если узлы не ответили."""
     if s.get("hot") and now - s.get("hot_t", 0) < WDS_HOT_EVERY:
         return True
-    s["hot_t"] = now - WDS_HOT_EVERY + 3600                  # сбой — повтор через час
+    s["hot_t"] = now - WDS_HOT_EVERY + 3600                  # сбой, смена адреса, неясный итог — новая сверка через час
     sig, err = _wds_rpc(s, "getSignaturesForAddress", [WDS_PAYER, {"limit": 10}])
     if not isinstance(sig, list):
         s.setdefault("hot", WDS_HOT0)
-        _wds_err(s, now, f"узлы не отдали операции плательщика сметаний ({err})")
+        _wds_err(s, now, f"узлы не отдали операции плательщика сметаний ({err})", "acc")
         return False
+    sig = [x for x in sig if isinstance(x, dict)]
+    bt = [x["blockTime"] for x in sig if isinstance(x.get("blockTime"), (int, float))]
+    if not bt or now - max(bt) > 6 * 3600:                   # сметаний в Solana у Binance тысячи в сутки
+        log("ЗАВОДЫ", "Solana: у плательщика сметаний Binance " + (f"нет операций {(now - max(bt)) / 3600:.0f} ч" if bt
+                                                                   else "узел не показал операций")
+                      + " — если Binance сменил плательщика, 🐋⁺ не видит сметаний в Solana")
     votes = {}
-    for x in [x for x in sig if isinstance(x, dict) and not x.get("err")][:3]:
+    for x in [x for x in sig if not x.get("err")][:3]:
         tx, err = _wds_rpc(s, "getTransaction", [x.get("signature"), {"encoding": "jsonParsed",
                                                                        "maxSupportedTransactionVersion": 0}])
         r = _wds_tx(tx) if isinstance(tx, dict) else None
@@ -3739,25 +3849,50 @@ def _wds_hot(s, now):
     if not votes:
         s.setdefault("hot", WDS_HOT0)
         return True
+    cur = s.get("hot") or WDS_HOT0
     hot = max(votes, key=votes.get)
-    if hot != s.get("hot"):
+    if votes.get(cur, 0) >= votes[hot]:                      # при равенстве голосов — прежний адрес
+        hot = cur
+    if hot == cur:
+        s["hot"], s["hot_t"] = cur, now                      # адрес подтверждён — следующая сверка через сутки
+    elif votes[hot] >= 2:
         if s.get("hot"):
-            log("ЗАВОДЫ", f"Solana: горячий кошелёк Binance сменился: {s['hot'][:8]}… → {hot[:8]}… — счета собираются заново")
+            log("ЗАВОДЫ", f"Solana: горячий кошелёк Binance сменился: {s['hot'][:8]}… → {hot[:8]}… — счета собираются "
+                          "заново, новая сверка через час")
         s.update(hot=hot, acc={}, bal={}, cand={})
-    s["hot_t"] = now
+    else:
+        s["hot"] = cur
+        log("ЗАВОДЫ", f"Solana: одна операция плательщика сметаний пополнила другой кошелёк ({hot[:8]}…), остальные узел "
+                      f"не отдал — одного голоса мало, адрес горячего кошелька прежний ({cur[:8]}…), сверка через час")
     return True
 
 
 def _wds_accounts(s, now):
     """Счета горячего кошелька по токенам списка: до WDS_ACC_BATCH новых за проход (getTokenAccountsByOwner по монете),
     при нескольких — с наибольшим остатком; первый остаток — точка отсчёта. Нет счёта — пустая строка: монеты на кошельке
-    ещё не было, проверка — раз в сутки заново. → False, если узлы не ответили."""
-    acc = s.setdefault("acc", {})
-    for m in [m for m in s.get("tok") or {} if m not in acc][:WDS_ACC_BATCH]:
+    ещё не было, проверка — раз в сутки заново. Узел ответил, что неверен сам запрос (адрес из списка — не монета Solana), —
+    тоже пустая строка и строка в журнал: раньше такой ответ считался сбоем узлов, эта монета запрашивалась первой
+    на каждом проходе, и до опроса остатков дело не доходило — 🐋⁺ не видел в Solana ничего. Узлы не ответили — остальные
+    счета после паузы; монета, на которой это повторяется, идёт в очереди последней, а после WDS_TRIES сбоев подряд
+    при работающем опросе остатков ждёт суточной перепроверки. → False, если узлы не ответили."""
+    acc, tok, bad = s.setdefault("acc", {}), s.get("tok") or {}, s.setdefault("acc_bad", {})
+    alive = any(acc.values()) and now - s.get("bal_t", 0) <= 3 * WDS_EVERY   # остатки других монет узлы сейчас отдают
+    for m in sorted((m for m in tok if m not in acc), key=lambda m: bad.get(m, 0))[:WDS_ACC_BATCH]:
         r, err = _wds_rpc(s, "getTokenAccountsByOwner", [s["hot"], {"mint": m}, {"encoding": "jsonParsed"}])
         if not isinstance(r, dict):
-            _wds_err(s, now, f"узлы не отдали счёт горячего кошелька по {s['tok'][m][0]} ({err})")
+            bad[m] = bad.get(m, 0) + 1
+            wrong = (err or "").startswith("rpc:")           # ответ о самом адресе, а не сбой узла
+            if wrong or (bad[m] >= WDS_TRIES and alive):
+                acc[m] = ""
+                log("ЗАВОДЫ", f"Solana: {tok[m][0]}: "
+                    + (f"узел не принял адрес монеты {m[:8]}…" if wrong else f"узлы {bad[m]} раз подряд не отдали счёт")
+                    + f" ({err}) — монета без счёта до перепроверки через сутки")
+                del bad[m]
+                if wrong:
+                    continue
+            _wds_err(s, now, f"узлы не отдали счёт горячего кошелька по {tok[m][0]} ({err})", "acc")
             return False
+        bad.pop(m, None)
         best = None
         for a in r.get("value") or []:
             try:
@@ -3775,7 +3910,11 @@ def _wds_accounts(s, now):
 def _wds_poll(s, now):
     """Остатки счетов горячего кошелька одним запросом getMultipleAccounts (по 100 счетов): рост за WDS_EVERY на ≥ WDS_JUMP
     монет в обращении — кандидат (сметание может быть в одном интервале с выводами клиентов, поэтому порог вдвое ниже
-    порога события). → False, если узлы не ответили."""
+    порога события). Кандидат помнит: since — прошлый удачный опрос (с него смотрим операции счёта), t — когда скачок
+    замечен (от него срок разбора: раньше срок шёл от since, и после перерыва в опросе дольше 34 мин скачок выбрасывался
+    неразобранным, хотя сметание могло пройти минуту назад), d — на сколько вырос остаток, got — сколько из этого уже
+    объяснено расшифрованными операциями (_wds_cands). Новый скачок на счёте с ещё не разобранным кандидатом — прибавка
+    к d и новый срок. → False, если узлы не ответили."""
     accs = [(m, a) for m, a in (s.get("acc") or {}).items() if a and m in (s.get("tok") or {})]
     bal, cand = s.setdefault("bal", {}), s.setdefault("cand", {})
     since = s.get("bal_t") or now - WDS_EVERY
@@ -3792,44 +3931,79 @@ def _wds_poll(s, now):
             except (KeyError, TypeError):
                 continue                                     # счёт закрыт — остаток не трогаем
             b0 = bal.get(a); bal[a] = amt
-            if b0 is not None and amt - b0 >= WDS_JUMP * s["tok"][m][2] and a not in cand:
-                cand[a] = {"m": m, "since": since}
+            if b0 is not None and amt - b0 >= WDS_JUMP * s["tok"][m][2]:
+                if a in cand:
+                    cand[a].update(t=now, d=cand[a].get("d", 0.0) + amt - b0)
+                else:
+                    cand[a] = {"m": m, "since": since, "t": now, "d": amt - b0, "got": 0.0}
     s["bal_t"] = now
     return True
 
 
 def _wds_cands(s, now, t0):
-    """Скачки остатка: операции счёта с прошлой проверки (getSignaturesForAddress), расшифровка новых — до WDS_TX за проход
-    (остальные — в следующем). Расшифрованные помнятся двое суток. → False, если узлы не ответили."""
-    cand, seen = s.setdefault("cand", {}), s.setdefault("seen", {})
-    budget = WDS_TX
-    for a in list(cand):
+    """Скачки остатка: операции счёта с прошлого удачного опроса (getSignaturesForAddress по WDS_SIGS, вглубь — пока не
+    старше since − 5 мин и не старше часа: вход по более старому сметанию уже невозможен), расшифровка новых от старых
+    к новым. За проход — до WDS_TX запросов операций счетов и до WDS_TX расшифровок, остальное — в следующем; первыми идут
+    кандидаты, которых давно не смотрели. Расшифрованные помнятся двое суток.
+    Кандидат снимается, когда все видимые операции расшифрованы и пополнения кошелька в них покрывают скачок (c["d"]).
+    Раньше он снимался после первого же просмотра, и сметание терялось молча, если узел отставал на секунды: остаток уже
+    вырос, а операции в выдаче ещё нет, или getTransaction вернул null — такая подпись к тому же считалась разобранной.
+    Теперь подпись помечается, только когда операция действительно расшифрована, а необъяснённый скачок смотрим на каждом
+    проходе до срока WD_LATE + 2 × WDS_EVERY от скачка — потом одна строка в журнал. Операции позже последнего опроса
+    остатков не разбираем: скачок они не объясняют, а крупные дадут свой скачок на следующем опросе (разобранные заранее,
+    они оставили бы тот скачок без объяснения). → False, если узлы не ответили (пауза «cand»: опрос остатков она
+    не задерживает)."""
+    cand, seen, tok = s.setdefault("cand", {}), s.setdefault("seen", {}), s.get("tok") or {}
+    budget = pages = WDS_TX
+    num = lambda v: f"{v:,.0f}".replace(",", " ")
+    for a in sorted(cand, key=lambda a: cand[a].get("chk", 0)):
         c = cand[a]
-        if now - c["since"] > WD_LATE + 2 * WDS_EVERY:       # вход всё равно опоздал бы — не тратим запросы
+        t = c.get("t", c["since"])                           # у кандидата прежней версии бота t нет — срок от since, как было
+        d, fs = c.get("d") or 0.0, (tok.get(c["m"]) or ["?"])[0]
+        if now - t > WD_LATE + 2 * WDS_EVERY:                # вход всё равно опоздал бы — не тратим запросы
             del cand[a]
-            log("ЗАВОДЫ", f"Solana: скачок остатка {s['tok'].get(c['m'], ['?'])[0]} не разобран вовремя — пропуск")
+            log("ЗАВОДЫ", f"Solana: скачок остатка {fs}" + (f" на {num(d)}" if d else "") + f" не объяснён за "
+                f"{(now - t) / 60:.0f} мин: в операциях счёта видно пополнений на {num(c.get('got') or 0.0)} — пропуск "
+                "(узлы не показали или не отдали операцию)")
             continue
-        if time.time() - t0 > WDS_RPC_S:
-            return True
-        sig, err = _wds_rpc(s, "getSignaturesForAddress", [a, {"limit": 25}])
-        if not isinstance(sig, list):
-            _wds_err(s, now, f"узлы не отдали операции счёта горячего кошелька ({err})")
-            return False
-        new = [x for x in sig if isinstance(x, dict) and not x.get("err") and x.get("signature") not in seen
-               and (x.get("blockTime") or 0) >= c["since"] - 300]
+        if budget <= 0 or pages <= 0 or time.time() - t0 > WDS_RPC_S:
+            break                                            # остальные кандидаты — в следующем проходе
+        lo, hi = max(c["since"] - 300, now - WD_LATE - 2100), (s.get("bal_t") or now) if "t" in c else now
+        sig, q, full = [], {"limit": WDS_SIGS}, False
+        while pages > 0 and time.time() - t0 <= WDS_RPC_S:
+            page, err = _wds_rpc(s, "getSignaturesForAddress", [a, q])
+            if not isinstance(page, list):
+                _wds_err(s, now, f"узлы не отдали операции счёта горячего кошелька ({err})", "cand")
+                return False
+            pages -= 1
+            sig += [x for x in page if isinstance(x, dict)]
+            end = page[-1] if page and isinstance(page[-1], dict) else {}
+            if len(page) < WDS_SIGS or (end.get("blockTime") or 0) < lo or not end.get("signature"):
+                full = True                                  # выдача дошла до начала окна
+                break
+            q = {"limit": WDS_SIGS, "before": end["signature"]}   # следующая страница — операции старше последней
+        c["chk"] = now
+        new = [x for x in sig if not x.get("err") and x.get("signature") and x["signature"] not in seen
+               and lo <= (x.get("blockTime") or 0) <= hi]
+        left = len(new)
         for x in new[::-1]:                                  # от старых к новым
             if budget <= 0 or time.time() - t0 > WDS_RPC_S:
-                return True                                  # остальное — в следующем проходе
+                break                                        # остальное — в следующем проходе
             tx, err = _wds_rpc(s, "getTransaction", [x["signature"], {"encoding": "jsonParsed",
                                                                        "maxSupportedTransactionVersion": 0}])
             if tx is None and err:
-                _wds_err(s, now, f"узлы не отдали операцию ({err})")
+                _wds_err(s, now, f"узлы не отдали операцию ({err})", "cand")
                 return False
             budget -= 1
+            if not isinstance(tx, dict):
+                continue                                     # узел ещё не видит операцию (null) — повтор в следующем проходе
             seen[x["signature"]] = now
-            if isinstance(tx, dict):
-                _wds_check(s, c["m"], x["signature"], tx)
-        del cand[a]
+            left -= 1
+            r = _wds_tx(tx, c["m"])
+            c["got"] = (c.get("got") or 0.0) + (max(0.0, r[0].get(s.get("hot"), 0.0)) if r else 0.0)
+            _wds_check(s, c["m"], x["signature"], tx)
+        if full and not left and (c.get("got") or 0.0) >= d * 0.999:
+            del cand[a]
     for k in [k for k, ts in seen.items() if ts < now - 2 * 86400]:
         del seen[k]
     return True
@@ -3845,6 +4019,11 @@ def _wds_enter(state, s, now):
         if now > p["te"] + WD_LATE:
             del pend[fs]
             log("ЗАВОДЫ", p["what"] + f" — вход 🐋⁺ опоздал больше чем на {WD_LATE // 60} мин, сделки нет")
+            continue
+        h = _wd_young(fs, p["te"])                           # до запроса свечей — как в _wd_enter
+        if h is not None:
+            del pend[fs]
+            log("ЗАВОДЫ", p["what"] + f" — фьючерс запущен {h:.0f} ч назад, моложе суток, 🐋⁺ без сделки")
             continue
         k = _closed_15m(fs, p["te"], 100)
         if not k or len(k) < 97 or int(k[-97][0]) // 1000 + 900 != p["te"] - 86400:
@@ -3874,28 +4053,40 @@ def _wds_enter(state, s, now):
 
 
 def _wds_rule(state, w, now):
-    """Часть 🐋⁺ в Solana (research/s220–s221): вход по готовым событиям; адрес горячего кошелька Binance (раз в сутки,
-    по плательщику сметаний); счета по родным токенам Solana из списка (_wds_map); остатки — раз в WDS_EVERY; скачки —
-    операции и расшифровка; события. Время на вызовы Solana — до WDS_RPC_S за проход, после сбоя — пауза (_wds_err)."""
+    """Часть 🐋⁺ в Solana (research/s220–s221): вход по готовым событиям; остатки — раз в WDS_EVERY; скачки — операции
+    и расшифровка, события; адрес горячего кошелька Binance (раз в сутки, по плательщику сметаний); счета по родным токенам
+    Solana из списка (_wds_map). Время на вызовы Solana — до WDS_RPC_S за проход, после сбоя — пауза (_wds_err).
+    Опрос остатков идёт первым и ждёт только своей паузы: он один замечает сметание, а разбор скачков, сверка адреса
+    и сбор счетов могут подождать. Раньше порядок был обратный, и сбой любого из этих запросов отменял опрос остатков —
+    на время паузы до 30 мин, а при «плохом» адресе монеты в списке — навсегда."""
     s = w.setdefault("sol", {})
     msgs = _wds_enter(state, s, now)
     if not s.get("tok") or now < s.get("rpc_next", 0):
         return msgs
-    t0 = time.time()
-    if not _wds_hot(s, now) or not s.get("hot"):
-        return msgs
-    if now - s.get("acc_t", 0) >= WDS_HOT_EVERY:             # монеты без счёта — проверить заново раз в сутки
-        s["acc"] = {m: a for m, a in (s.get("acc") or {}).items() if a}
-        s["acc_t"] = now
-    if not _wds_accounts(s, now) or time.time() - t0 > WDS_RPC_S:
-        return msgs
-    if now - s.get("poll_t", 0) >= WDS_EVERY:
-        s["poll_t"] = now
-        if not _wds_poll(s, now):
+    eth = {v[0] for v in (w.get("tok") or {}).values()}     # фьючерс есть и в списке Ethereum — его заводы видит 🐋
+    both = sorted(v[0] for v in s["tok"].values() if v[0] in eth)   # (_wds_map); здесь — для списка, собранного до правки
+    if both:
+        s["tok"] = {m: v for m, v in s["tok"].items() if v[0] not in eth}
+        log("ЗАВОДЫ", f"Solana: из списка родных токенов убраны монеты с адресом в Ethereum: {', '.join(both)}")
+    try:
+        t0 = time.time()
+        if s.get("hot") and now - s.get("poll_t", 0) >= WDS_EVERY:
+            s["poll_t"] = now
+            if not _wds_poll(s, now):
+                return msgs
+            s.pop("rpc_wait", None); s.pop("rpc_next", None)    # узлы ответили — паузы нет
+        if s.get("cand") and now >= s.get("cand_next", 0) and time.time() - t0 <= WDS_RPC_S and _wds_cands(s, now, t0):
+            s.pop("cand_wait", None); s.pop("cand_next", None)
+        if now < s.get("acc_next", 0) or time.time() - t0 > WDS_RPC_S or not _wds_hot(s, now) or not s.get("hot"):
             return msgs
-    if s.get("cand") and time.time() - t0 <= WDS_RPC_S and not _wds_cands(s, now, t0):
-        return msgs
-    s.pop("rpc_wait", None); s.pop("rpc_next", None)        # узлы ответили — паузы нет
+        if now - s.get("acc_t", 0) >= WDS_HOT_EVERY:         # монеты без счёта — проверить заново раз в сутки
+            s["acc"] = {m: a for m, a in (s.get("acc") or {}).items() if a}
+            s["acc_bad"] = {m: n for m, n in (s.get("acc_bad") or {}).items() if m in s["tok"]}
+            s["acc_t"] = now
+        if _wds_accounts(s, now):
+            s.pop("acc_wait", None); s.pop("acc_next", None)
+    except Exception as e:                                   # сбой разбора ответа узла не должен терять сообщения о входах
+        log("ЗАВОДЫ", f"Solana: сбой опроса: {e!r}")
     return msgs
 
 
@@ -3921,19 +4112,35 @@ def whale_deposit_rule(state):
             w["nolab"] = now
             log("ЗАВОДЫ", f"нет файла меток бирж {os.path.basename(WD_LABELS)} — правило 🐋 молчит (обновление пришло не полностью?)")
         return []
-    _wd_refresh(w, now)
+    # Шаги ниже — каждый под своей защитой: сбой разбора ответа CoinMarketCap или узла не должен отменять вход по готовым
+    # событиям (они ждут не дольше 30 мин), терять уже собранные сообщения о входах и останавливать соседнюю сеть
+    try:
+        _wd_refresh(w, now)
+    except Exception as e:
+        _wd_tmp.clear(); w["tok_next"] = now + 600
+        log("ЗАВОДЫ", f"сбой обновления списка токенов: {e!r} — повтор через 10 мин")
     tok = w.get("tok") or {}
     if not tok:
         return []
     rpc_ok = now >= w.get("rpc_next", 0)                     # после сбоя узлов — пауза (_wd_err)
-    if rpc_ok:
-        _wd_decimals(w)
+    try:
+        if rpc_ok:
+            _wd_decimals(w, now)
+    except Exception as e:
+        w["dec_next"] = now + 600
+        log("ЗАВОДЫ", f"сбой запроса знаков после запятой: {e!r} — повтор через 10 мин")
     msgs = _wd_enter(state, w, now)
-    if rpc_ok and now - w.get("poll_t", 0) >= WD_EVERY:
-        w["poll_t"] = now
-        _wd_poll(w, lab, tok, now)
-    msgs += _wd_watch(w, now)
-    msgs += _wds_rule(state, w, now)                         # 🐋⁺: заводы в Solana
+    try:
+        if rpc_ok and now - w.get("poll_t", 0) >= WD_EVERY:
+            w["poll_t"] = now
+            _wd_poll(w, lab, tok, now)
+        msgs += _wd_watch(w, now)
+    except Exception as e:
+        log("ЗАВОДЫ", f"сбой опроса блоков Ethereum: {e!r}")
+    try:
+        msgs += _wds_rule(state, w, now)                     # 🐋⁺: заводы в Solana
+    except Exception as e:
+        log("ЗАВОДЫ", f"сбой части Solana: {e!r}")
     last = w.setdefault("last", {})
     for k in [k for k, ts in last.items() if ts < now - 3 * 86400]:
         del last[k]
@@ -4036,14 +4243,19 @@ TK_BEFORE, TK_AFTER = 2 * 3600, 6 * 3600          # окно записи сде
 TK_BUDGET, TK_PASS_S, TK_KEEP = 25, 20, 6.5 * 86400   # за проход — до 25 запросов и 20 с; биржи хранят сделки 7 суток
 TK_API = {"upbit": "https://api.upbit.com", "bithumb": "https://api.bithumb.com"}
 TK_TZ = {"upbit": 0, "bithumb": 9 * 3600}         # сутки и параметр to: у Upbit — UTC, у Bithumb — время Сеула
+TK_HEAD = "ts_ms,price,volume,side,sequential_id\n"   # пятая колонка — номер сделки у биржи (с 01.12.2026; раньше её не было)
 
 
 def _tk_page(ex, coin, pos, cursor):
-    """До 500 сделок рынка KRW-coin не позже момента pos в пределах суток биржи (новые первыми); [] — сделок нет или
-    рынка нет (404), None — сбой."""
+    """До 500 сделок рынка KRW-coin раньше момента pos (новые первыми): Upbit отдаёт только сделки тех же суток, Bithumb
+    продолжает страницу и в предыдущие сутки; [] — сделок нет или рынка нет (404), None — сбой. Параметр to обеих бирж свою
+    секунду не включает (проверено 01.12.2026), поэтому pos — граница «строго раньше», а конец суток (pos — полночь биржи)
+    запрашивается без to: с to=23:59:59 сделки последней секунды суток Upbit не приходили."""
     sh = TK_TZ[ex]
-    day, today = int((pos + sh) // 86400), int((time.time() + sh) // 86400)
-    q = {"market": f"KRW-{coin}", "count": 500, "to": datetime.fromtimestamp(pos + sh, timezone.utc).strftime("%H:%M:%S")}
+    day, today = int((pos - 1 + sh) // 86400), int((time.time() + sh) // 86400)
+    q = {"market": f"KRW-{coin}", "count": 500}
+    if (pos + sh) % 86400:
+        q["to"] = datetime.fromtimestamp(pos + sh, timezone.utc).strftime("%H:%M:%S")
     if today > day:
         q["daysAgo"] = today - day
     if cursor:
@@ -4059,19 +4271,30 @@ def _tk_page(ex, coin, pos, cursor):
 
 def _tk_close(j, tmp, why=None):
     """Окно записано (why=None) — сделки по возрастанию времени в kr_ticks/ГГГГ-ММ/<биржа>_<монета>_<начало окна>.csv.gz;
-    иначе — запись брошена, причина в журнал службы."""
+    иначе — запись брошена, причина в журнал службы. Строки временного файла берутся все как есть: одинаковые строки —
+    разные сделки (в одну миллисекунду по одной цене проходит несколько сделок одного объёма; раньше повторы убирались,
+    и на Upbit пропадало 7–9% сделок), а дважды одна сделка во временный файл не попадает (kr_ticks_watch)."""
     span = (f"{datetime.fromtimestamp(j['a'], timezone.utc):%d.%m %H:%M}–"
             f"{datetime.fromtimestamp(j['b'], timezone.utc):%d.%m %H:%M} UTC")
     if why is None:
+        rows = []
         try:
-            rows = sorted(set(open(tmp, encoding="utf-8").read().split()), key=lambda r: int(r.split(",")[0]))
+            with open(tmp, encoding="utf-8") as f:
+                for ln in f:
+                    r = ln.strip().split(",")
+                    try:
+                        rows.append((int(r[0]), int(r[4]), ",".join(r)))
+                    except (IndexError, ValueError):
+                        continue
         except OSError:
             rows = []
+        rows.reverse()                                       # страницы шли от новых сделок к старым; при равных времени
+        rows.sort(key=lambda r: r[:2])                       # и номере (Bithumb) — в обратном порядке выдачи биржи
         d = os.path.join(TK_DIR, datetime.fromtimestamp(j["a"], timezone.utc).strftime("%Y-%m"))
         os.makedirs(d, exist_ok=True)
         fn = os.path.join(d, f"{j['ex']}_{j['coin']}_{j['a']}.csv.gz")
         with gzip.open(fn, "wt", encoding="utf-8") as f:
-            f.write("ts_ms,price,volume,side\n" + "".join(r + "\n" for r in rows))
+            f.write(TK_HEAD + "".join(r[2] + "\n" for r in rows))
         log("ТИКИ", f"{KL_NAME[j['ex']]} {j['coin']}: {len(rows)} сделок за {span}")
     else:
         log("ТИКИ", f"{KL_NAME[j['ex']]} {j['coin']} {span}: запись брошена — {why}")
@@ -4087,7 +4310,21 @@ def kr_ticks_watch(state):
     сливаются. После конца окна сделки докачиваются от конца к началу по курсору (/v1/trades/ticks; биржи хранят 7 суток),
     за проход — до 25 запросов и 20 с; недокачанное продолжается в следующих проходах и после перезапуска (state["tk"],
     временный файл kr_ticks/tmp/). Итог — kr_ticks/ГГГГ-ММ/<биржа>_<монета>_<начало окна>.csv.gz рядом с state.json:
-    «время мс,цена,объём,сторона» (B — покупка тейкера, A — продажа). Только запись: сделок и сообщений в чат нет."""
+    «время мс,цена,объём,сторона,номер сделки у биржи» (B — покупка тейкера, A — продажа). Только запись: сделок и сообщений
+    в чат нет.
+    Чтобы ни одна сделка не пропала и не записалась дважды (правка 01.12.2026):
+    - вход отмечается просмотренным по бирже, только когда известен список её рынков: раньше после перезапуска со сбоем
+      списка окно терялось. Монеты в списке нет — решение ждёт конца окна: список в памяти бывает старше нового рынка (🇰🇷🆕);
+    - страница режется по границе секунды: сделки последней (самой старой) секунды полной страницы не пишутся, следующая
+      страница начинается с этой секунды целиком. Курсор Bithumb работает с точностью до секунды (и номера сделок у него
+      повторяются), и остаток секунды, на которой кончилась страница, раньше пропадал; у Upbit курсор точный, для него
+      такая резка ничего не меняет;
+    - в задании хранится размер временного файла на момент последней записи state.json (sz): после остановки посреди
+      прохода дописанное позже отрезается и качается заново. Задание прежней версии (без sz) начинается заново;
+    - в задании хранится наименьший уже разобранный номер сделки (lid): сделки с номером не меньше него пришли повторно
+      и не пишутся (страница Bithumb на начале суток не кончается, и запрос «конец прошлых суток» отдаёт те же сделки ещё
+      раз; раньше такие повторы убирались вместе с настоящими сделками-близнецами). Номер сделки у обеих бирж растёт
+      со временем: время мс × 10⁴, у Upbit — плюс порядок в миллисекунде."""
     st = state.setdefault("tk", {})
     jobs, seen = st.setdefault("jobs", []), st.setdefault("seen", {})
     now = time.time()
@@ -4098,18 +4335,27 @@ def kr_ticks_watch(state):
             sid = f"{key}|{t.get('sym')}|{op:.0f}"
             if now - op > TK_KEEP or sid in seen:
                 continue
-            seen[sid] = op
             coin = re.sub(r"^(1000000|100000|10000|1000)", "", str(t.get("sym")))
             a, b = int(op - TK_BEFORE), int(op + TK_AFTER)
+            wait = False
             for ex in ("upbit", "bithumb"):
-                if coin not in kr.get(ex, ()):
+                if f"{sid}|{ex}" in seen:                    # по этой бирже вход уже разобран
                     continue
-                j = next((j for j in jobs if j["coin"] == coin and j["ex"] == ex and j["pos"] is None
-                          and j["a"] <= b and a <= j["b"]), None)
-                if j:
-                    j["a"], j["b"] = min(j["a"], a), max(j["b"], b)
-                else:
-                    jobs.append({"coin": coin, "ex": ex, "a": a, "b": b, "pos": None, "cur": None, "n": 0, "fail": 0})
+                if coin in (kr.get(ex) or ()):
+                    j = next((j for j in jobs if j["coin"] == coin and j["ex"] == ex and j["pos"] is None
+                              and j["a"] <= b and a <= j["b"]), None)
+                    if j:
+                        j["a"], j["b"] = min(j["a"], a), max(j["b"], b)
+                    else:
+                        jobs.append({"coin": coin, "ex": ex, "a": a, "b": b, "pos": None, "cur": None, "n": 0, "fail": 0})
+                elif not kr.get(ex) or now < b + 300:        # списка рынков ещё нет или рынок мог появиться позже списка
+                    wait = True
+                    continue
+                seen[f"{sid}|{ex}"] = op
+            if not wait:                                     # обе биржи разобраны — одна отметка на вход, как раньше
+                seen[sid] = op
+                for ex in ("upbit", "bithumb"):
+                    seen.pop(f"{sid}|{ex}", None)
     for sid in [k for k, op in seen.items() if now - op > 8 * 86400]:
         del seen[sid]
     t_stop, budget, bad = time.time() + TK_PASS_S, TK_BUDGET, set()
@@ -4122,10 +4368,24 @@ def kr_ticks_watch(state):
         if now - j["a"] > TK_KEEP:
             jobs.remove(j); _tk_close(j, tmp, "окно старше 6,5 суток, биржа его уже не отдаёт")
             continue
-        if j["pos"] is None or not os.path.exists(tmp):
+        try:
+            size = os.path.getsize(tmp)
+        except OSError:
+            size = -1
+        if j["pos"] is None or j.get("sz") is None or size < j["sz"]:
+            if j["pos"] is not None:                             # начатое прежней версией (в файле могли быть пропуски и
+                log("ТИКИ", f"{KL_NAME[j['ex']]} {j['coin']}: окно качается заново — "   # повторы) или файл потерян
+                    + ("задание начато прежней версией бота" if j.get("sz") is None else "временный файл короче записанного"))
             os.makedirs(os.path.dirname(tmp), exist_ok=True)
             open(tmp, "w").close()
-            j.update(pos=j["b"], cur=None, n=0)
+            j.update(pos=j["b"] + 1, cur=None, n=0, sz=0, lid=None)
+            j.pop("done", None)
+        elif size > j["sz"]:                                     # бота остановили посреди прохода: в файле есть страницы,
+            with open(tmp, "r+b") as f:                          # которых нет в записанном состоянии, — их качаем заново
+                f.truncate(j["sz"])
+        if j.get("done"):                                        # всё скачано, но итоговый файл в прошлый раз не записался
+            _tk_close(j, tmp); jobs.remove(j)
+            continue
         while budget > 0 and time.time() < t_stop:
             page = _tk_page(j["ex"], j["coin"], j["pos"], j["cur"]); budget -= 1
             if page is None:
@@ -4133,31 +4393,41 @@ def kr_ticks_watch(state):
                 if j["fail"] % 30 == 1:
                     log("ТИКИ", f"{KL_NAME[j['ex']]} {j['coin']}: биржа не отдала сделки, повтор в следующих проходах")
                 break
-            rows, oldest = [], None
+            rows = []                                            # (время мс, номер сделки, строка файла) — в порядке биржи
             for x in page:
                 try:
                     ts, px, v = int(x["timestamp"]), float(x["trade_price"]), float(x["trade_volume"])
-                except (KeyError, TypeError, ValueError):
+                    sq = int(x.get("sequential_id") or 0)
+                except (KeyError, TypeError, ValueError, AttributeError):
                     continue
-                oldest = ts if oldest is None else min(oldest, ts)
-                if j["a"] * 1000 <= ts <= j["b"] * 1000:
-                    rows.append(f"{ts},{px:.10g},{v:.10g},{'B' if x.get('ask_bid') == 'BID' else 'A'}")
-            if rows:
+                rows.append((ts, sq, f"{ts},{px:.10g},{v:.10g},{'B' if x.get('ask_bid') == 'BID' else 'A'},{sq}"))
+            oldest = min((r[0] for r in rows), default=None)
+            cur, lid = None, j.get("lid")
+            if len(page) >= 500 and rows:                        # страница полная — есть сделки старше
+                keep = [r for r in rows if r[0] // 1000 > oldest // 1000]
+                cur = min(r[1] for r in keep or rows)            # следующая страница — сделки с номером меньше этого
+                if cur and keep:
+                    rows = keep                                  # последняя секунда придёт целиком со следующей страницей
+                elif cur and j["ex"] == "bithumb":               # вся страница — одна секунда, точнее курсор Bithumb не умеет
+                    log("ТИКИ", f"Bithumb {j['coin']}: в одной секунде не меньше 500 сделок — остаток этой секунды биржа "
+                                "не отдаёт")
+            if lid:                                              # уже записанное приходит снова: страница Bithumb на начале
+                rows = [r for r in rows if not r[1] or r[1] < lid]   # суток не кончается, и запрос прошлых суток её повторяет
+            lid = min([x for x in [lid, cur] + [r[1] for r in rows] if x], default=None)
+            out = [r[2] for r in rows if j["a"] * 1000 <= r[0] <= j["b"] * 1000]
+            if out:
                 with open(tmp, "a", encoding="utf-8") as f:
-                    f.write("\n".join(rows) + "\n")
-                j["n"] += len(rows)
-            if oldest is not None and oldest < j["a"] * 1000:   # дошли до начала окна
-                jobs.remove(j); _tk_close(j, tmp)
-                break
-            cur = page[-1].get("sequential_id") if page else None
-            if len(page) < 500 or not cur:                       # сутки биржи кончились — к предыдущим
+                    f.write("\n".join(out) + "\n")
+            n, sz = j["n"] + len(out), os.path.getsize(tmp)      # курсор и размер файла меняются в состоянии вместе
+            pos = j["pos"]
+            if not cur:                                          # сутки биржи кончились — к предыдущим
                 sh = TK_TZ[j["ex"]]
-                j["pos"], j["cur"] = int((j["pos"] + sh) // 86400) * 86400 - sh - 1, None
-                if j["pos"] < j["a"]:
-                    jobs.remove(j); _tk_close(j, tmp)
-                    break
-            else:
-                j["cur"] = cur
+                pos = int((pos - 1 + sh) // 86400) * 86400 - sh
+            if (oldest is not None and oldest < j["a"] * 1000) or pos <= j["a"]:   # дошли до начала окна
+                j.update(n=n, sz=sz, lid=lid, done=1)
+                _tk_close(j, tmp); jobs.remove(j)
+                break
+            j.update(pos=pos, cur=cur, n=n, sz=sz, lid=lid)
 
 
 PR_DIR = os.path.join(os.path.dirname(os.path.abspath(STATE_FILE)), "usdt_premium")

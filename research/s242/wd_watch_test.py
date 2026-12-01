@@ -62,7 +62,7 @@ def fake_http(url, data=None, timeout=30, ctype=None):
 
 scanner.http = fake_http
 state = {"wd": {"tok": {AAA: ["AAA", "AAA", 1e9], BBB: ["BBB", "BBB", 1e9]}, "tok_t": T0, "dec": {AAA: 18, BBB: 18},
-                "block": HEAD[0] - 10}}
+                "block": HEAD[0] - scanner.WD_CONF - 7}}   # блоки теста — глубже отставания WD_CONF от последнего блока
 
 
 def check(cond, what):
@@ -80,14 +80,15 @@ w = state["wd"]
 lab = scanner._wd_labels()
 check(NEW in lab["bin"] and OLD in lab["bin"] and NEW in lab["cex"], "новый горячий кошелёк — среди адресов Binance и бирж")
 # 1. проход: пополнение на новый кошелёк, перекладка нового на старый, нулевой перевод отравителя, мелкий перевод
-add(HEAD[0] - 5, AAA, NEW, OLD, 2e7)            # 2% обращения — перекладка внутри Binance
-add(HEAD[0] - 4, BBB, USER, NEW, 1e7)           # 1% обращения — завод
-add(HEAD[0] - 3, AAA, POISON, NEW, 0)           # отравитель — ноль
-add(HEAD[0] - 6, AAA, USER, OLD, 1e3)           # мелкий перевод пользователя на старый адрес — в счёт, не событие
+C = scanner.WD_CONF
+add(HEAD[0] - C - 2, AAA, NEW, OLD, 2e7)        # 2% обращения — перекладка внутри Binance
+add(HEAD[0] - C - 1, BBB, USER, NEW, 1e7)       # 1% обращения — завод
+add(HEAD[0] - C, AAA, POISON, NEW, 0)           # отравитель — ноль
+add(HEAD[0] - C - 3, AAA, USER, OLD, 1e3)       # мелкий перевод пользователя на старый адрес — в счёт, не событие
 m = run()
 pend = w.get("pend", {})
 check("BBB" in pend and "AAA" not in pend, f"событие — только завод BBB на новый кошелёк; перекладка AAA — не завод ({sorted(pend)})")
-check(w["cnt"]["n"] == 2 and w["cnt"]["blk"] == HEAD[0] - 3 - (HEAD[0] - 10 + 1) + 1,
+check(w["cnt"]["n"] == 2 and w["cnt"]["blk"] == 7,
       f"счёт сторожа: 2 перевода (завод и мелкий), без перекладки и нуля; блоков {w['cnt']['blk']}")
 check(not m, "в первые сутки сторож молчит")
 # 2. смена суток: прошлые сутки — мало переводов, но и блоков мало — без сообщения

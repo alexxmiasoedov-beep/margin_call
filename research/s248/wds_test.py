@@ -306,8 +306,7 @@ CLOCK[0] = s["rpc_next"] + 1
 # 8. лимит расшифровок за проход: 8 новых операций на счёте — 6 в одном проходе, остальные — в следующем
 s["poll_t"] = 0
 for i in range(8):
-    sweep(f"small{i}", "SAA", 1e5, CLOCK[0] - 80 + i)
-BAL["ata_Hot1_SAA"] += 3e6                               # общий скачок ≥ 0,2% обращения
+    sweep(f"small{i}", "SAA", 5e5, CLOCK[0] - 80 + i)    # вместе 0,4% обращения — скачок ≥ 0,2%, каждое меньше 0,5%
 SOL["txcalls"] = 0
 run()
 first = SOL["txcalls"]
@@ -320,7 +319,7 @@ check(first == scanner.WDS_TX and SOL["txcalls"] == 8 and not s.get("cand"),
 # 9. скачок, не разобранный вовремя (> 30 мин), — пропуск со строкой
 s["cand"] = {"ata_Hot1_SBB": {"m": MINT["SBB"], "since": CLOCK[0] - 3 * H}}
 run()
-check(not s.get("cand") and any("не разобран вовремя" in x for x in LOG), "устаревший скачок — пропуск со строкой")
+check(not s.get("cand") and any("не объяснён" in x for x in LOG), "устаревший скачок — пропуск со строкой")
 
 # 10. смена горячего кошелька через сутки: адрес по свежим сметаниям, счета заново
 CLOCK[0] += D

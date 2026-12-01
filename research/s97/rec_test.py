@@ -38,8 +38,8 @@ def ticks_api(ex, q):
     sh = scanner.TK_TZ[ex]
     today = int((CLOCK[0] + sh) // 86400)
     day = today - int(q.get("daysAgo", 0))
-    hh, mm, ss = map(int, q["to"].split(":"))
-    end = day * 86400 - sh + hh * 3600 + mm * 60 + ss              # UTC-момент «to» в эти сутки
+    hh, mm, ss = map(int, q["to"].split(":")) if "to" in q else (24, 0, 0)   # без to — до конца этих суток
+    end = day * 86400 - sh + hh * 3600 + mm * 60 + ss              # UTC-момент «to» в эти сутки (сам он в ответ не входит)
     start = day * 86400 - sh
     end = min(end, CLOCK[0])
     seq_end = int(q["cursor"]) if q.get("cursor") else None
@@ -124,7 +124,7 @@ for (ex, coin), a, b in ((("upbit", "AAA"), DAY0 + 8 * 3600, DAY0 + 17 * 3600), 
     L = read(ex, coin, a)
     ts = [int(r.split(",")[0]) for r in L[1:]]
     want = [t * 1000 for t in range((a + STEP - 1) // STEP * STEP, b + 1, STEP)]
-    check(L[0] == "ts_ms,price,volume,side" and ts == want,
+    check(L[0] == "ts_ms,price,volume,side,sequential_id" and ts == want,
           f"{ex} {coin}: все сделки окна по возрастанию, без пропусков и дублей ({len(ts)} из {len(want)})")
 L = read("bithumb", "CCC", DAY0 + 10 * 3600)
 sides = {r.split(",")[3] for r in L[1:]}
