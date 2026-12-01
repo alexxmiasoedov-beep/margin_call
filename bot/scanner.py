@@ -1099,11 +1099,20 @@ def repay_wide_rule(state, posts):
 
 
 KR_SHARE_MIN = 0.20                    # корейский шорт: доля Upbit + Bithumb в объёме за час (вместе с фьючерсом Binance)
+KR_LATE = 480                          # 🇰🇷 🛒 🟩 🇹🇷: не хватило данных монеты — свеча повторяется в следующих проходах, пока
+                                       # с её закрытия прошло не больше 8 мин (как O9_LATE у ⏰); дальше — как раньше: строка
+                                       # в журнал, без входа
 _kr_markets = {"ts": 0, "upbit": set(), "bithumb": set()}
+_kr_pass, _tr_pass = {}, {}            # проходы одной свечи korea_rule и turkey_rule: кандидаты и что уже проверено — повтор
+                                       # не скачивает заново свечи проверенных монет и не повторяет готовые входы и сообщения.
+                                       # Живёт до отметки свечи (или до следующей свечи); после перезапуска бота свеча
+                                       # разбирается заново
 
 
 def _kr_list():
-    """KRW-рынки Upbit и Bithumb: кэш на 6 ч; если биржа не ответила — прежний список и повтор через 10 мин."""
+    """KRW-рынки Upbit и Bithumb. Списки каждые 5 мин обновляет опрос 🇰🇷🆕 (kr_listing_rule скачивает их и так): монета,
+    которая только начала торговаться к воне, видна 🇰🇷 ⏰ 🔝 👀 через минуты, а не через часы (раньше кэш жил 6 ч). Свой
+    запрос — только если списки не обновлялись 6 ч; если биржа не ответила — прежний список и повтор через 10 мин."""
     if time.time() - _kr_markets["ts"] > 6 * 3600:
         ok = True
         for ex, url in (("upbit", "https://api.upbit.com/v1/market/all"), ("bithumb", "https://api.bithumb.com/v1/market/all")):
@@ -1116,20 +1125,52 @@ def _kr_list():
     return _kr_markets
 
 
+KR_PX_BAND = (0.1, 10.0)               # цена монеты в Корее (в USDT по курсу той же биржи) к цене фьючерса за одну монету:
+                                       # вне полосы — под тем же тикером другая монета (тёзка отличается на порядки). Полоса
+                                       # широкая: при закрытом вводе премия Кореи доходила до +622% (ZK на Upbit, research/s29),
+                                       # и такая монета — та же самая
+_kr_px = {}                            # (биржа, монета) → (T, цена в USDT): запоминает _kr_volume по тем же свечам, без
+                                       # новых запросов
+
+
 def _kr_volume(ex, coin, T):
     """Объём KRW-рынка монеты на бирже ex за 4 закрытые 15-мин свечи до T, в долларах (по KRW-USDT той же биржи).
-    None — биржа не ответила. Upbit ждёт время в UTC с «Z», Bithumb — в KST без зоны; граница to — не включительно."""
+    None — биржа не ответила. Upbit ждёт время в UTC с «Z», Bithumb — в KST без зоны; граница to — не включительно.
+    Попутно запоминает цену монеты на бирже в USDT (_kr_px) — для сверки тикера с фьючерсом (_kr_namesake)."""
     base = {"upbit": "https://api.upbit.com", "bithumb": "https://api.bithumb.com"}[ex]
     to = (datetime.fromtimestamp(T, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ex == "upbit"
           else datetime.fromtimestamp(T + 9 * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"))
     c = http_json(f"{base}/v1/candles/minutes/15?market=KRW-{coin}&to={to}&count=4", 15)
     fx = http_json(f"{base}/v1/candles/minutes/15?market=KRW-USDT&to={to}&count=1", 15)
+    _kr_px.pop((ex, coin), None)
     try:
         krw = sum(float(x["candle_acc_trade_price"]) for x in c
                   if T - 3600 <= datetime.fromisoformat(x["candle_date_time_utc"]).replace(tzinfo=timezone.utc).timestamp() < T)
-        return krw / float(fx[0]["trade_price"])
+        vol = krw / float(fx[0]["trade_price"])
     except (TypeError, KeyError, ValueError, IndexError, ZeroDivisionError):
         return None
+    try:                                                       # цена закрытия самой поздней свечи; нет её — сверки не будет
+        last = max(c, key=lambda x: x["candle_date_time_utc"])
+        _kr_px[(ex, coin)] = (T, float(last["trade_price"]) / float(fx[0]["trade_price"]))
+    except (TypeError, KeyError, ValueError, IndexError, ZeroDivisionError):
+        pass
+    return vol
+
+
+def _kr_namesake(s, coin, c, exs, T):
+    """Тот же тикер — та же монета? У Binance и корейских бирж тикеры иногда совпадают у разных монет (на фьючерсах были
+    BOB и 1000000BOB), и доля «Кореи» тогда считается по чужому рынку. Цена монеты на корейской бирже в USDT (по KRW-USDT
+    той же биржи, из свечей _kr_volume часа T) к цене фьючерса c за одну монету (1000PEPE → цена / 1000) вне полосы
+    KR_PX_BAND — пояснение для журнала; иначе (и когда цены нет) None. exs — биржи, давшие оборот за час: биржа без
+    сделок в долю не входит, и её давняя цена ничего не решает."""
+    m = re.match(r"(1000000|100000|10000|1000)", s)
+    fpx = c / float(m.group(1)) if m else c
+    for ex in exs:
+        hit = _kr_px.get((ex, coin))
+        if hit and hit[0] == T and fpx > 0 and hit[1] > 0 and not KR_PX_BAND[0] <= hit[1] / fpx <= KR_PX_BAND[1]:
+            return (f"цена KRW-{coin} на {ex.capitalize()} {hit[1]:.6g} $ при цене фьючерса {fpx:.6g} $ за монету — похоже, "
+                    "под этим тикером в Корее другая монета")
+    return None
 
 
 def _pump_at(k):
@@ -1192,7 +1233,8 @@ NR_SPOT_MAX, NR_NORM_MIN, NR_KR_MAX, NR_TR_MAX = 0.12, 0.03, 0.20, 0.10   # ло
 def noretail_check(s, coin, T, fut, kr_share, spot):
     """Лонг «памп без розницы» (журнал 🟩, research/s5/ВЫВОДЫ.md) для пампа, найденного korea_rule: у монеты есть спот Binance
     к USDT (торгуется ≥ 8 суток, обычная доля ≥ 3% — медиана часовых долей за 7 суток), а в час пампа спот дал < 12% объёма
-    (вместе с фьючерсом), Корея < 20%, пара к лире < 10%. spot — цены спота Binance {пара: цена}. Возвращает (подходит, пояснение)."""
+    (вместе с фьючерсом), Корея < 20%, пара к лире < 10%. spot — цены спота Binance {пара: цена}. Возвращает (подходит, пояснение).
+    Подходит = None — Binance не отдал данные, проверка не сделана: её стоит повторить (korea_rule повторяет до KR_LATE)."""
     if kr_share is None:
         return False, "доля Кореи неизвестна"
     name = next((n for n in (s, coin) if f"{n}USDT" in spot), None)
@@ -1200,7 +1242,7 @@ def noretail_check(s, coin, T, fut, kr_share, spot):
         return False, "нет спота Binance"
     sk = spot_json(f"/api/v3/klines?symbol={name}USDT&interval=15m&endTime={T * 1000 - 1}&limit=1000")
     if not isinstance(sk, list):
-        return False, "Binance не отдал свечи спота — проверка не сделана"
+        return None, "Binance не отдал свечи спота — проверка не сделана"
     if not sk or int(sk[0][0]) // 1000 > T - 8 * 86400:
         return False, "спот торгуется меньше 8 суток"
     sv = {int(x[0]) // 1000: float(x[7]) for x in sk}
@@ -1210,7 +1252,7 @@ def noretail_check(s, coin, T, fut, kr_share, spot):
     if tname:
         tk = spot_json(f"/api/v3/klines?symbol={tname}TRY&interval=15m&endTime={T * 1000 - 1}&limit=4")
         if not isinstance(tk, list):
-            return False, "Binance не отдал свечи пары к лире — проверка не сделана"
+            return None, "Binance не отдал свечи пары к лире — проверка не сделана"
         try:
             tr = sum(float(x[7]) for x in tk if T - 3600 <= int(x[0]) // 1000 < T) / float(spot["USDTTRY"])
         except (TypeError, KeyError, ValueError, ZeroDivisionError):
@@ -1222,7 +1264,7 @@ def noretail_check(s, coin, T, fut, kr_share, spot):
     # обычная доля спота: медиана долей за 167 часов до часа пампа (часы отсчитываются от закрытия свечи пампа, как в бэктесте)
     fk = _closed_15m(s, T, 673)
     if fk is None:
-        return False, why + "; Binance не отдал свечи фьючерса за неделю — проверка не сделана"
+        return None, why + "; Binance не отдал свечи фьючерса за неделю — проверка не сделана"
     if len(fk) < 672:
         return False, why + "; фьючерс торгуется меньше недели"
     fv = {int(x[0]) // 1000: float(x[7]) for x in fk}
@@ -1242,14 +1284,14 @@ def spot_pump_check(s, coin, T, k, spot):
     """Шорт «памп на споте» (журнал 🛒, research/s49/ВЫВОДЫ.md) для пампа, найденного korea_rule: доля спота Binance к USDT
     в обороте за последний полный час по часам (спот / (спот + фьючерс Binance), как в бэктесте: час, который закончился
     не позже закрытия свечи пампа T) ≥ 26%. k — 15-мин свечи фьючерса до T включительно, spot — цены спота {пара: цена}.
-    Возвращает (подходит, пояснение)."""
+    Возвращает (подходит, пояснение); подходит = None — Binance не отдал свечи спота, проверку стоит повторить."""
     name = next((n for n in (s, coin) if f"{n}USDT" in spot), None)
     if not name:
         return False, "нет спота Binance"
     H = (T // 3600) * 3600                                         # конец последнего полного часа
     sk = spot_json(f"/api/v3/klines?symbol={name}USDT&interval=15m&endTime={H * 1000 - 1}&limit=4")
     if not isinstance(sk, list):
-        return False, "Binance не отдал свечи спота — проверка не сделана"
+        return None, "Binance не отдал свечи спота — проверка не сделана"
     sp = sum(float(x[7]) for x in sk if H - 3600 <= int(x[0]) // 1000 < H)
     fut = sum(float(x[7]) for x in k if H - 3600 <= int(x[0]) // 1000 < H)
     share = sp / max(sp + fut, 1.0)
@@ -1300,107 +1342,170 @@ def korea_rule(state):
     """Корейский шорт (журнал 🇰🇷, research/mm2/ВЫВОДЫ.md): раз в 15 мин, на закрытии свечи, по всем фьючерсам Binance —
     памп +15% за ≤ 2 ч из покоя; если за последний час Upbit + Bithumb дали ≥ 20% объёма (вместе с фьючерсом Binance) —
     виртуальный шорт; при ≥ 3 из 6 условий (korea_star) — ещё и шорт 🇰🇷⭐ (тейк 7 / стоп 20). Тот же памп без розницы
-    (noretail_check) — виртуальный лонг 🟩. Только виртуальные сделки. Возвращает сообщения для чата."""
+    (noretail_check) — виртуальный лонг 🟩. Только виртуальные сделки.
+    Памп — событие одной свечи, поэтому сбой данных не должен его терять: если не пришли свечи фьючерса, оборот корейской
+    биржи, цены или свечи спота, свеча не отмечается проверенной и повторяется в следующих проходах, пока с её закрытия
+    прошло не больше KR_LATE; дальше — как раньше: строка в журнал, без входа. Что в свече уже сделано, помнит _kr_pass:
+    свечи проверенных монет заново не скачиваются, решённые этапы пампа (доля Кореи, 🛒, 🟩) не повторяются — ни входы,
+    ни сообщения. Возвращает сообщения для чата."""
     T = candle_due(state, "kr_last_T", "КОРЕЯ")
     if T is None:
         return []
-    trader.contract("BTC")                                     # загружает список бессрочных контрактов USDT
-    tick = ticker24()
-    if not isinstance(tick, list):
-        return candle_retry("kr_last_T", "Binance не отдал цены фьючерсов за сутки (ticker/24hr)")
-    candle_done(state, "kr_last_T", T)
-    cands = []
-    for x in tick:
-        s = str(x.get("symbol", ""))
-        try:
-            hi, lo = float(x["highPrice"]), float(x["lowPrice"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if s in trader._contracts and lo > 0 and hi >= lo * 1.15:     # памп +15% за 2 ч виден и в размахе за сутки
-            cands.append(s[:-4])
+    P = _kr_pass
+    if P.get("T") != T or P.get("state") is not state:         # первый проход свечи: кандидаты — по размаху цены за сутки
+        trader.contract("BTC")                                 # загружает список бессрочных контрактов USDT
+        if not trader._contracts:                              # без списка не нашлось бы ни кандидатов, ни строки в журнале
+            return candle_retry("kr_last_T", "Binance не отдал список контрактов")
+        tick = ticker24()
+        if not isinstance(tick, list):
+            return candle_retry("kr_last_T", "Binance не отдал цены фьючерсов за сутки (ticker/24hr)")
+        cands = []
+        for x in tick:
+            s = str(x.get("symbol", ""))
+            try:
+                hi, lo = float(x["highPrice"]), float(x["lowPrice"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if s in trader._contracts and lo > 0 and hi >= lo * 1.15:     # памп +15% за 2 ч виден и в размахе за сутки
+                cands.append(s[:-4])
+        P.clear()
+        P.update(T=T, state=state, cands=cands, seen=set(), done=set(), pumps={})
+    cands, done, pumps = P["cands"], P["done"], P["pumps"]     # done — проверенные монеты, pumps — пампы без части данных
+    final = time.time() - T > KR_LATE                          # окно повтора прошло: чего не пришло, того нет — как раньше
+    need = [s for s in cands if s not in done and s not in pumps]         # свечи этих монет ещё не получены
     with ThreadPoolExecutor(8) as ex:
-        ks = dict(zip(cands, ex.map(lambda s: _closed_15m(s, T, 481), cands)))   # 5 суток: суточная пауза между пампами — как в бэктесте
+        ks = dict(zip(need, ex.map(lambda s: _closed_15m(s, T, 481), need)))   # 5 суток: суточная пауза между пампами — как в бэктесте
     # пампы рынка за сутки до T (для 🇰🇷⭐): журнал найденных пампов + пампы в свечах кандидатов (если бот перезапускался)
     plog = [p for p in state.get("pump_log", []) if p[1] >= T - 26 * 3600]
-    seen = {(p[0], p[1]) for p in plog if T - 86400 <= p[1] < T}
-    for s in cands:
+    seen = P["seen"]
+    seen |= {(p[0], p[1]) for p in plog if T - 86400 <= p[1] < T}
+    for s in need:
         seen |= {(s, tt) for tt in _pump_times(ks.get(s) or []) if T - 86400 <= tt < T}
     n24 = len(seen); btc24 = None
     kr = _kr_list(); msgs = []; spot = None
     missing = [ex for ex in ("upbit", "bithumb") if not kr[ex]]   # список KRW-рынков биржи не загрузился
-    miss = [s for s in cands if ks.get(s) is None]
-    if miss:
-        log("КОРЕЯ", "пампы не проверены — Binance не отдал свечи:", ", ".join(miss))
     for s in cands:
-        k = ks.get(s)
-        if not k or len(k) < 20:
+        if s in done:
             continue
-        i = _pump_at(k)
-        if i is None:
-            continue
-        plog.append([s, T])
+        w = pumps.get(s)
+        if w is None:                                          # свечи монеты в этой свече ещё не разбирались
+            k = ks.get(s)
+            if k is None:
+                continue                                       # Binance не отдал свечи — повтор (miss ниже)
+            i = _pump_at(k) if len(k) >= 20 else None
+            if i is None:
+                done.add(s)
+                continue
+            w = pumps[s] = {"k": k, "i": i, "vols": {}}        # памп: этапы «kr», «sp», «nr» отмечаются по мере решения
+            if [s, T] not in plog:                             # свеча могла начаться до перезапуска бота — без дублей
+                plog.append([s, T])
+        k, i = w["k"], w["i"]
         coin = re.sub(r"^(1000000|100000|10000|1000)", "", s)
         c0, c = float(k[i][4]), float(k[-1][4]); hi = max(float(x[2]) for x in k[i + 1:])
         fut = sum(float(x[7]) for x in k[-4:])
         head = f"памп {(hi / c0 - 1) * 100:+.0f}% за {(len(k) - 1 - i) * 15} мин из покоя (закрытие {(c / c0 - 1) * 100:+.0f}%)"
-        exs = [ex for ex in ("upbit", "bithumb") if coin in kr[ex]]
-        if not exs:
-            if missing:
-                log("КОРЕЯ", s, head, f"— не загружен список рынков {'/'.join(e.capitalize() for e in missing)}, доля Кореи неизвестна")
-            else:
-                log("КОРЕЯ", s, head, "— монеты нет на Upbit/Bithumb")
-            kr_share = None if missing else 0.0
-        else:
-            vols = {ex: _kr_volume(ex, coin, T) for ex in exs}
+        if "kr" not in w:                                      # этап 1 — доля Кореи: 🇰🇷 🇰🇷ᶠ 🇰🇷⭐
+            exs = [ex for ex in ("upbit", "bithumb") if coin in kr[ex]]
+            vols = {ex: w["vols"].get(ex) for ex in exs}
+            for ex in exs:
+                if vols[ex] is None:                           # оборот, полученный в прошлом проходе, заново не запрашивается
+                    vols[ex] = w["vols"][ex] = _kr_volume(ex, coin, T)
             got = sum(v for v in vols.values() if v is not None)
             share = got / (got + fut) if got + fut > 0 else 0.0
-            kr_share = share if all(v is not None for v in vols.values()) and not missing else None
-            note = (f"{head}; доля Кореи за час {share * 100:.0f}% ("
-                    + ", ".join(f"{ex.capitalize()} {v / 1e6:.2f} млн $" if v is not None else f"{ex.capitalize()}: нет данных"
-                                for ex, v in vols.items())
-                    + f", фьючерс Binance {fut / 1e6:.2f} млн $)")
-            log("КОРЕЯ", s, note)
-            if share >= KR_SHARE_MIN:
-                msgs += kr_open(state, s, note, c, T)
-                if btc24 is None:                             # BTC за сутки — один раз за проход (98: текущая незакрытая свеча отбрасывается)
-                    kb = _closed_15m("BTC", T, 98)
-                    btc24 = float(kb[-1][4]) / float(kb[-97][4]) - 1 if kb and len(kb) >= 97 else float("nan")
-                ok, why = korea_star(s, k, i, T, share, n24, btc24 if btc24 == btc24 else None)
-                log("КОРЕЯ⭐", s, why + (" → шорт 🇰🇷⭐" if ok else ""))
-                if ok:
-                    m = trader.virt_open(state, "virtual_KRS", s, "KR⭐", f"{note}; {why}", price=c)
-                    if m:
-                        msgs.append(m)
+            full = not missing and all(v is not None for v in vols.values())
+            if not full and share < KR_SHARE_MIN and not final:
+                # не пришёл оборот биржи или её список рынков, а с ними доля может дойти до порога. Раньше такой оборот
+                # считался нулём — и корейский шорт терялся; теперь этап ждёт следующего прохода
+                log("КОРЕЯ", s, head, "— доля Кореи пока неизвестна ("
+                    + ", ".join([f"не загружен список рынков {e.capitalize()}" for e in missing]
+                                + [f"{e.capitalize()} не отдал оборот за час" for e, v in vols.items() if v is None])
+                    + "), повтор в следующем проходе")
+            elif not exs:
+                if missing:
+                    log("КОРЕЯ", s, head, f"— не загружен список рынков {'/'.join(e.capitalize() for e in missing)}, доля Кореи неизвестна")
+                else:
+                    log("КОРЕЯ", s, head, "— монеты нет на Upbit/Bithumb")
+                w["kr"] = None if missing else 0.0
+            else:
+                w["kr"] = share if full else None
+                note = (f"{head}; доля Кореи за час {share * 100:.0f}% ("
+                        + ", ".join(f"{ex.capitalize()} {v / 1e6:.2f} млн $" if v is not None else f"{ex.capitalize()}: нет данных"
+                                    for ex, v in vols.items())
+                        + f", фьючерс Binance {fut / 1e6:.2f} млн $)")
+                log("КОРЕЯ", s, note)
+                odd = _kr_namesake(s, coin, c, [ex for ex, v in vols.items() if v], T) if share >= KR_SHARE_MIN else None
+                if odd:
+                    log("КОРЕЯ", s, f"{odd}: корейского шорта нет")
+                elif share >= KR_SHARE_MIN:
+                    msgs += kr_open(state, s, note, c, T)
+                    if btc24 is None:                         # BTC за сутки — один раз за проход (98: текущая незакрытая свеча отбрасывается)
+                        kb = _closed_15m("BTC", T, 98)
+                        btc24 = float(kb[-1][4]) / float(kb[-97][4]) - 1 if kb and len(kb) >= 97 else float("nan")
+                    ok, why = korea_star(s, k, i, T, share, n24, btc24 if btc24 == btc24 else None)
+                    log("КОРЕЯ⭐", s, why + (" → шорт 🇰🇷⭐" if ok else ""))
+                    if ok:
+                        m = trader.virt_open(state, "virtual_KRS", s, "KR⭐", f"{note}; {why}", price=c)
+                        if m:
+                            msgs.append(m)
+        if "sp" in w and ("nr" in w or "kr" not in w):
+            continue                                           # 🛒 решён, 🟩 тоже или ждёт долю Кореи — цены спота не нужны
         if spot is None:                                      # цены спота Binance — один раз за проход, когда есть памп
             px = spot_json("/api/v3/ticker/price")
             spot = {str(x.get("symbol")): x.get("price") for x in px} if isinstance(px, list) else {}
         if not spot:
-            log("РОЗНИЦА", s, f"{head}; Binance не отдал цены спота — проверка не сделана")
+            log("РОЗНИЦА", s, f"{head}; Binance не отдал цены спота — проверка не сделана"
+                + ("" if final else ", повтор в следующем проходе"))
             spot = None                                       # у следующего пампа этой свечи — новая попытка
+            if final:
+                w.setdefault("sp", False); w.setdefault("nr", False)
             continue
-        try:                                                   # 🛒 памп на споте (research/s49)
-            ok_sp, why_sp = spot_pump_check(s, coin, T, k, spot)
-            log("СПОТ-ПАМП", s, f"{head}; {why_sp}" + (" → шорт 🛒" if ok_sp else ""))
-            if ok_sp:
-                was = _virt_is_open(state, "virtual_SP", s), _virt_is_open(state, "virtual_SP8", s)
-                m = trader.virt_open(state, "virtual_SP", s, "SP", f"{head}; {why_sp}", price=c)
-                m8 = trader.virt_open(state, "virtual_SP8", s, "SP", f"{head}; {why_sp}", price=c)  # 🛒⁸: выход через 8 ч
-                new = not was[0] and _virt_is_open(state, "virtual_SP", s), not was[1] and _virt_is_open(state, "virtual_SP8", s)
-                if not new[1]:
-                    log("СПОТ-ПАМП", s, "🛒⁸ без входа: " + ("сделка ещё открыта" if was[1] else "кулдаун или баланс"))
-                if all(new):
-                    msgs.append(m + "\n🛒⁸ тот же шорт: выход через 8 ч, без тейка, стоп 10%")   # обычно входят вместе
-                else:
-                    msgs += [x for x in (m, m8) if x]
-        except Exception as e:
-            log("СПОТ-ПАМП", s, f"ошибка проверки: {e!r}")
-        ok, why = noretail_check(s, coin, T, fut, kr_share, spot)
-        log("РОЗНИЦА", s, f"{head}; {why}" + (" → лонг 🟩" if ok else ""))
-        if ok:
-            m = trader.virt_open(state, "virtual_L", s, "NR", f"{head}; {why}", price=c)
-            if m:
-                msgs.append(m)
+        if "sp" not in w:                                      # этап 2 — 🛒 🛒⁸
+            try:                                               # 🛒 памп на споте (research/s49)
+                ok_sp, why_sp = spot_pump_check(s, coin, T, k, spot)
+                if ok_sp is not None or final:                 # None — Binance не отдал свечи спота: этап ждёт повтора
+                    w["sp"] = bool(ok_sp)
+                log("СПОТ-ПАМП", s, f"{head}; {why_sp}"
+                    + (" → шорт 🛒" if ok_sp else "" if "sp" in w else ", повтор в следующем проходе"))
+                if ok_sp:
+                    was = _virt_is_open(state, "virtual_SP", s), _virt_is_open(state, "virtual_SP8", s)
+                    m = trader.virt_open(state, "virtual_SP", s, "SP", f"{head}; {why_sp}", price=c)
+                    m8 = trader.virt_open(state, "virtual_SP8", s, "SP", f"{head}; {why_sp}", price=c)  # 🛒⁸: выход через 8 ч
+                    new = not was[0] and _virt_is_open(state, "virtual_SP", s), not was[1] and _virt_is_open(state, "virtual_SP8", s)
+                    if not new[1]:
+                        log("СПОТ-ПАМП", s, "🛒⁸ без входа: " + ("сделка ещё открыта" if was[1] else "кулдаун или баланс"))
+                    if all(new):
+                        msgs.append(m + "\n🛒⁸ тот же шорт: выход через 8 ч, без тейка, стоп 10%")   # обычно входят вместе
+                    else:
+                        msgs += [x for x in (m, m8) if x]
+            except Exception as e:
+                w["sp"] = False
+                log("СПОТ-ПАМП", s, f"ошибка проверки: {e!r}")
+        if "nr" not in w and "kr" in w:                        # этап 3 — 🟩: ему нужна решённая доля Кореи
+            kr_share = w["kr"]
+            ok, why = noretail_check(s, coin, T, fut, kr_share, spot)
+            if ok is not None or final:                        # None — Binance не отдал свечи: этап ждёт повтора
+                w["nr"] = bool(ok)
+            log("РОЗНИЦА", s, f"{head}; {why}" + (" → лонг 🟩" if ok else "" if "nr" in w else ", повтор в следующем проходе"))
+            if ok:
+                m = trader.virt_open(state, "virtual_L", s, "NR", f"{head}; {why}", price=c)
+                if m:
+                    msgs.append(m)
+    for s in [s for s, w in pumps.items() if "kr" in w and "sp" in w and "nr" in w]:
+        done.add(s); del pumps[s]                              # все три этапа пампа решены — свечи больше не нужны
     state["pump_log"] = plog
+    miss = [s for s in cands if s not in done and s not in pumps]         # Binance не отдал свечи фьючерса
+    if (miss or pumps) and not final:
+        why = "; ".join(x for x in ("нет свечей фьючерса: " + ", ".join(miss) if miss else "",
+                                    "не хватило данных о пампе: " + ", ".join(pumps) if pumps else "") if x)
+        if P.get("why") != why:                                # в журнал — когда причина новая, а не в каждом проходе
+            log("КОРЕЯ", "свеча повторится в следующих проходах —", why)
+        P["why"] = why
+        candle_retry("kr_last_T", "проверена не вся — " + why)
+        return msgs
+    if miss:
+        log("КОРЕЯ", "пампы не проверены — Binance не отдал свечи:", ", ".join(miss))
+    candle_done(state, "kr_last_T", T)
+    P.clear()
     return msgs
 
 
@@ -1420,47 +1525,65 @@ def spot_json(path, timeout=15):
 def turkey_rule(state):
     """Турецкий набег (журнал 🇹🇷, research/s2/ВЫВОДЫ.md): раз в 15 мин, на закрытии свечи, по фьючерсам Binance, у которых есть
     спотовая пара к турецкой лире: фьючерс за 4 ч вырос на 10%+, доля пары к лире в объёме за час (спот в $ + фьючерс) ≥ 10%
-    и в 3+ раза выше обычной (медиана часовых долей за 7 суток) → виртуальный шорт. Возвращает сообщения для чата."""
+    и в 3+ раза выше обычной (медиана часовых долей за 7 суток) → виртуальный шорт.
+    Если Binance не отдал свечи монеты (фьючерс, пара к лире, часовые за неделю), свеча не отмечается проверенной
+    и повторяется в следующих проходах, пока с её закрытия прошло не больше KR_LATE; проверенные монеты заново
+    не запрашиваются и входы не повторяются (_tr_pass). Возвращает сообщения для чата."""
     T = candle_due(state, "tr_last_T", "ТУРЦИЯ")
     if T is None:
         return []
-    trader.contract("BTC")                                     # загружает список бессрочных контрактов USDT
-    px = spot_json("/api/v3/ticker/price")
-    if not isinstance(px, list):
-        return candle_retry("tr_last_T", "Binance не отдал цены спота")
-    spot = {str(x.get("symbol")): x.get("price") for x in px}
-    try:
-        usdtry = float(spot["USDTTRY"])
-    except (KeyError, TypeError, ValueError):
-        return candle_retry("tr_last_T", "нет курса USDT/TRY")
-    tick = ticker24()
-    if not isinstance(tick, list):
-        return candle_retry("tr_last_T", "Binance не отдал цены фьючерсов за сутки (ticker/24hr)")
-    candle_done(state, "tr_last_T", T)
-    cands = []
-    for x in tick:
-        s = str(x.get("symbol", ""))
-        if s not in trader._contracts:
-            continue
-        sym = s[:-4]
-        name = next((n for n in (sym, re.sub(r"^(1000000|100000|10000|1000)", "", sym)) if f"{n}TRY" in spot), None)
+    P = _tr_pass
+    if P.get("T") != T or P.get("state") is not state:         # первый проход свечи: кандидаты — по размаху цены за сутки
+        trader.contract("BTC")                                 # загружает список бессрочных контрактов USDT
+        if not trader._contracts:                              # без списка не нашлось бы ни кандидатов, ни строки в журнале
+            return candle_retry("tr_last_T", "Binance не отдал список контрактов")
+        px = spot_json("/api/v3/ticker/price")
+        if not isinstance(px, list):
+            return candle_retry("tr_last_T", "Binance не отдал цены спота")
+        spot = {str(x.get("symbol")): x.get("price") for x in px}
         try:
-            hi, lo = float(x["highPrice"]), float(x["lowPrice"])
+            usdtry = float(spot["USDTTRY"])
         except (KeyError, TypeError, ValueError):
-            continue
-        if name and lo > 0 and hi >= lo * (1 + TR_RISE_4H):        # рост за 4 ч на 10% виден и в размахе за сутки
-            cands.append((sym, name))
+            return candle_retry("tr_last_T", "нет курса USDT/TRY")
+        tick = ticker24()
+        if not isinstance(tick, list):
+            return candle_retry("tr_last_T", "Binance не отдал цены фьючерсов за сутки (ticker/24hr)")
+        cands = []
+        for x in tick:
+            s = str(x.get("symbol", ""))
+            if s not in trader._contracts:
+                continue
+            sym = s[:-4]
+            name = next((n for n in (sym, re.sub(r"^(1000000|100000|10000|1000)", "", sym)) if f"{n}TRY" in spot), None)
+            try:
+                hi, lo = float(x["highPrice"]), float(x["lowPrice"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if name and lo > 0 and hi >= lo * (1 + TR_RISE_4H):        # рост за 4 ч на 10% виден и в размахе за сутки
+                cands.append((sym, name))
+        P.clear()
+        P.update(T=T, state=state, cands=cands, usdtry=usdtry, done=set(), k={})
+    cands, done, kept, usdtry = P["cands"], P["done"], P["k"], P["usdtry"]   # done — проверенные монеты, kept — свечи выросших
+    final = time.time() - T > KR_LATE                          # окно повтора прошло: чего не пришло, того нет — как раньше
+    need = [c for c in cands if c[0] not in done and c[0] not in kept]    # свечи этих монет ещё не получены
     with ThreadPoolExecutor(8) as ex:
-        ks = dict(zip([s for s, _ in cands], ex.map(lambda c: _closed_15m(c[0], T, 18), cands)))
-    msgs = []; H = T // 3600 * 3600; miss_s = []
-    miss_f = [sym for sym, _ in cands if ks.get(sym) is None]
+        ks = dict(zip([s for s, _ in need], ex.map(lambda c: _closed_15m(c[0], T, 18), need)))
+    msgs = []; H = T // 3600 * 3600; miss_f, miss_s, miss_w = [], [], []
     for sym, name in cands:
-        k = ks.get(sym)
-        if not k or len(k) < 17:
+        if sym in done:
+            continue
+        k = kept.get(sym) or ks.get(sym)
+        if k is None:
+            miss_f.append(sym)                                 # Binance не отдал свечи фьючерса — повтор
+            continue
+        if len(k) < 17:
+            done.add(sym)
             continue
         c = float(k[-1][4]); r4 = c / float(k[-17][4]) - 1
         if r4 < TR_RISE_4H:
+            done.add(sym)
             continue
+        kept[sym] = k                                          # дальше — запросы спота: при повторе эти свечи не скачиваются
         fut = sum(float(x[7]) for x in k[-4:])
         sk = spot_json(f"/api/v3/klines?symbol={name}TRY&interval=15m&endTime={T * 1000 - 1}&limit=4")
         if not isinstance(sk, list):
@@ -1473,14 +1596,18 @@ def turkey_rule(state):
         if share < TR_SHARE_MIN or tr + fut < TR_VOL_MIN:
             if share >= TR_SHARE_MIN / 2:                             # в журнал — только близкие к порогу
                 log("ТУРЦИЯ", sym, head, "— меньше порога")
+            done.add(sym)
             continue
         # обычная доля — медиана часовых долей за 7 суток до последнего часа; пара к лире должна торговаться ≥ 8 суток
         end = (H - 3600) * 1000 - 1
         sh = spot_json(f"/api/v3/klines?symbol={name}TRY&interval=1h&endTime={end}&limit=192")
         fh = http_json(f"https://fapi.binance.com/fapi/v1/klines?symbol={sym}USDT&interval=1h&endTime={end}&limit=168", 15)
         if not isinstance(sh, list) or not isinstance(fh, list):
-            log("ТУРЦИЯ", sym, head, "— Binance не отдал часовые свечи за неделю, проверка не сделана")
+            if final:
+                log("ТУРЦИЯ", sym, head, "— Binance не отдал часовые свечи за неделю, проверка не сделана")
+            miss_w.append(sym)
             continue
+        done.add(sym)                                          # данные есть — монета решена: повтор свечи вход не повторит
         if not sh or len(fh) < 150 or int(sh[0][0]) // 1000 > H - 192 * 3600:
             log("ТУРЦИЯ", sym, head, "— нет истории за неделю (пара или фьючерс моложе)")
             continue
@@ -1493,10 +1620,20 @@ def turkey_rule(state):
             m = trader.virt_open(state, "virtual_TR", sym, "TR", note, price=c)
             if m:
                 msgs.append(m)
+    if (miss_f or miss_s or miss_w) and not final:
+        left = (("нет свечей фьючерса", miss_f), ("нет свечей пары к лире", miss_s), ("нет часовых свечей за неделю", miss_w))
+        why = "; ".join(f"{nm}: " + ", ".join(x) for nm, x in left if x)
+        if P.get("why") != why:                                # в журнал — когда причина новая, а не в каждом проходе
+            log("ТУРЦИЯ", "свеча повторится в следующих проходах —", why)
+        P["why"] = why
+        candle_retry("tr_last_T", "проверена не вся — " + why)
+        return msgs
     if miss_f:
         log("ТУРЦИЯ", "рост за 4 ч не проверен — Binance не отдал свечи фьючерса:", ", ".join(miss_f))
     if miss_s:
         log("ТУРЦИЯ", "доля лиры не проверена — Binance не отдал свечи пары к лире:", ", ".join(miss_s))
+    candle_done(state, "tr_last_T", T)
+    P.clear()
     return msgs
 
 
@@ -2224,13 +2361,16 @@ def kr_listing_rule(state):
     if now - state.get("kl_try", 0) < KL_EVERY:
         return []
     state["kl_try"] = now
-    known = state.setdefault("kl_known", {}); wait = state.setdefault("kl_wait", {})
+    known = state.setdefault("kl_known", {}); wait = state.setdefault("kl_wait", {}); fresh = 0
     for ex, base in KL_API.items():
         j = http_json(f"{base}/v1/market/all", 15)
         cur = {str(x.get("market", ""))[4:] for x in j if isinstance(x, dict) and str(x.get("market", "")).startswith("KRW-")} \
             if isinstance(j, list) else set()
         if not cur:
             continue                                         # биржа не ответила — повтор через 5 мин
+        _kr_markets[ex] = cur; fresh += 1                    # тот же список нужен 🇰🇷 ⏰ 🔝 👀 (_kr_list) — свежий берут отсюда
+        if fresh == len(KL_API):
+            _kr_markets["ts"] = now                          # обе биржи ответили: _kr_list своих запросов не делает
         if ex not in known:
             known[ex] = sorted(cur)
             log("КОРЕЯ ЛИСТИНГ", f"{KL_NAME[ex]}: первый опрос — рынков к воне {len(cur)}, они считаются старыми, сделок нет")
@@ -2313,6 +2453,9 @@ KT_TOP, KT_NEW_H, KT_WARM_H, KT_CHUNK = 5, 168, 168, 100   # 🔝: пятёрк�
                                                             # на всех 480 рынках отвечает 414 — слишком длинный адрес)
 KT_MAJORS = {"XRP", "BTC", "ETH", "DOGE", "SOL", "SUI", "ONDO", "ADA", "WLD", "SHIB"}   # 10 постоянных лидеров оборота в Корее
                                                                                        # (research/s65, первая половина)
+KT_GAP_H, KT_LATE = 2, 480   # 🔝 и 👀: после перерыва в проверках дольше 2 ч первый час — только история пятёрки (кто входил
+                             # в неё за перерыв, неизвестно: «впервые за 7 суток» было бы ложным или запоздалым); вход,
+                             # которому не хватило цены Binance, повторяется в следующих проходах до 8 мин после закрытия часа
 
 
 _kt_cache = {"ts": 0.0, "per": None}   # обороты бирж за 24 ч: 🔝 и 👀 в одном проходе берут одни и те же данные
@@ -2364,33 +2507,120 @@ def _kt_volumes():
     return vol, ""
 
 
+def _virt_no_price(state, key, sym, m):
+    """trader.virt_open вернул m и сделки нет. None он возвращает в трёх случаях: сделка по монете уже открыта, идёт кулдаун
+    журнала или Binance не отдал марк-цену (запасной цены 🔝 и 👀 не дают). True — только третий: это сбой, а не отказ."""
+    v = state.get(key)
+    if m is not None or not v:
+        return False
+    cool = trader.VIRTUALS[key].get("cooldown_h", 0) * 3600 - trader.VIRT["cool_tol_s"]     # то же условие, что в virt_open
+    return all(t.get("closed") and time.time() - t["opened"] >= cool for t in v.get("trades", []) if t["sym"] == sym)
+
+
+def _kt_waiting(state, fs, T):
+    """🔝 ждёт цену Binance для входа по фьючерсу fs в часе T (state["kt"]["wait"], см. _top_open)."""
+    return any(w.get("fs") == fs and w.get("T") == T for w in ((state.get("kt") or {}).get("wait") or {}).values())
+
+
+def _top_open(state, sk, key, rule, tag, icon, w):
+    """Вход 🔝 (sk = "kt") или 👀 (sk = "rt") по записи w: монета c впервые за 7 суток в пятёрке часа T (у 👀 — пятёрке
+    списка lst), фьючерс fs, пояснение note, prev — прежняя запись истории пятёрки (её проход часа уже заменил на T).
+    Если сделка не открылась только из-за цены (Binance не отдал марк-цену), событие не теряется: история возвращается
+    к прежней, а запись остаётся в state[sk]["wait"] и повторяется в следующих проходах (_top_again), пока с закрытия
+    часа прошло не больше KT_LATE; не вышло и так — в следующем часе монета снова «впервые за 7 суток». Раньше история
+    оставалась записанной, и вход пропадал на 7 суток. 👀 ждёт так же, пока цену по этой монете ждёт 🔝: он входит только
+    вне 🔝. Возвращает сообщение для чата или None."""
+    st = state.setdefault(sk, {}); wait = st.setdefault("wait", {}); hist = st.setdefault(w.get("lst") or "hist", {})
+    T, c, fs, note = w["T"], w["c"], w["fs"], w["note"]
+    wk = f"{w['lst']}:{c}" if w.get("lst") else c
+    held = sk == "rt" and _kt_waiting(state, fs, T)              # 🔝 ещё не решил по монете — 👀 пока не входит
+    was = _virt_is_open(state, key, fs)
+    m = None if held else trader.virt_open(state, key, fs, rule, note)
+    opened = not was and _virt_is_open(state, key, fs)
+    if held or (not opened and _virt_no_price(state, key, fs, m)):
+        if w.get("prev") is None:
+            hist.pop(c, None)
+        else:
+            hist[c] = w["prev"]
+        why = "🔝 ждёт цену Binance по этой монете" if held else "Binance не отдал цену"
+        if time.time() - T <= KT_LATE:
+            wait[wk] = w
+            log(tag, fs, note + f" — {why}: вход повторится в следующем проходе")
+        else:
+            wait.pop(wk, None)
+            log(tag, fs, note + f" — {why}, а {KT_LATE // 60} мин после закрытия часа прошли: входа нет, в следующем часе "
+                               "монета снова «впервые за 7 суток»")
+        return None
+    wait.pop(wk, None)
+    hist[c] = T
+    log(tag, fs, note + (f" → шорт {icon}" if opened else " — сделка не открыта (уже есть, кулдаун 7 суток или мало баланса)"))
+    return m
+
+
+def _top_again(state, sk, key, rule, tag, icon):
+    """Входы 🔝 / 👀, которым в проходе часа не хватило цены Binance (state[sk]["wait"]): ещё попытка. Пятёрка заново
+    не считается и биржи не опрашиваются: монеты те же, что отобрал проход часа, запрос один — марк-цена. Возвращает
+    сообщения для чата."""
+    st = state.get(sk) or {}; msgs = []
+    for wk, w in sorted((st.get("wait") or {}).items()):
+        if not isinstance(w, dict) or any(k not in w for k in ("T", "c", "fs", "note")):
+            del st["wait"][wk]                                   # запись не разобрать — без неё, чтобы правило не встало
+            continue
+        T, fs = w["T"], w["fs"]
+        if sk == "rt" and _virt_entered(state, "virtual_KT", fs, T - RT_KT_H * 3600, T + KT_LATE + 120):
+            del st["wait"][wk]                                   # пока 👀 ждал, монету взял 🔝 (его повтор — не позже
+                                                                 # KT_LATE) — как если бы цена была сразу
+            st.setdefault(w.get("lst") or "hist", {})[w["c"]] = T
+            log(tag, fs, w["note"] + " — у монеты был вход 🔝 за 7 суток, пропуск")
+            continue
+        if time.time() - T > KT_LATE:
+            del st["wait"][wk]
+            log(tag, fs, f"цены Binance не было {KT_LATE // 60} мин после закрытия часа — входа нет, в следующем часе монета "
+                         "снова «впервые за 7 суток»")
+            continue
+        m = _top_open(state, sk, key, rule, tag, icon, w)
+        if m:
+            msgs.append(m)
+    return msgs
+
+
 def kr_top_rule(state):
     """Пятёрка по обороту в Корее (журнал 🔝, research/s65/ВЫВОДЫ.md): раз в час, в первые 10 мин после закрытия часа T, —
     обороты за 24 ч всех рынков к воне Upbit + Bithumb в $. Монеты с бессрочным фьючерсом Binance, кроме 10 постоянных
     лидеров (KT_MAJORS) и стейблкоинов, — по убыванию оборота. Монета в пятёрке, которой в ней не было 7 суток, фьючерс
     запущен не меньше суток назад → виртуальный шорт, тейк 10 / стоп 25 / 48 ч, одна сделка на монету за 7 суток.
     Первые 7 суток после запуска правила — только история пятёрки (state["kt"]["hist"]: монета → последний час в ней).
-    Возвращает сообщения для чата."""
+    Если прошлый проверенный час был больше KT_GAP_H часов назад (бот стоял, биржи не отвечали), этот час тоже только
+    записывает пятёрку: кто входил в неё за перерыв, неизвестно. Вход, которому не хватило цены Binance, не теряется —
+    повторяется в следующих проходах (_top_open, _top_again). Возвращает сообщения для чата."""
+    msgs = _top_again(state, "kt", "virtual_KT", "KT", "КОРЕЯ ТОП", "🔝")
     T = candle_due(state, "kt_last_T", "КОРЕЯ ТОП", step=3600)
     if T is None:
-        return []
+        return msgs
     vol, why = _kt_volumes()
     if vol is None:
-        return candle_retry("kt_last_T", why)
+        candle_retry("kt_last_T", why)
+        return msgs
     trader.contract("BTC")                                       # загружает список бессрочных контрактов USDT
     if not trader._contracts:
-        return candle_retry("kt_last_T", "Binance не отдал список контрактов")
+        candle_retry("kt_last_T", "Binance не отдал список контрактов")
+        return msgs
+    last = state.get("kt_last_T")                                # прошлый проверенный час — пока не затёрт отметкой этого
     candle_done(state, "kt_last_T", T)
     st = state.setdefault("kt", {}); hist = st.setdefault("hist", {}); since = st.setdefault("since", T)
     rows = sorted(((v, c, fs) for c, v in vol.items() if c not in KT_MAJORS and c not in KL_STABLE and (fs := _fut_sym(c))),
                   reverse=True)
     top = rows[:KT_TOP]
     log("КОРЕЯ ТОП", "пятёрка за 24 ч без лидеров: " + ", ".join(f"{c} {v / 1e6:.1f} млн $" for v, c, _ in top))
-    msgs = []
+    gap = last is not None and T - last > KT_GAP_H * 3600
+    if gap:
+        log("КОРЕЯ ТОП", f"перерыв в проверках {(T - last) / 3600:.0f} ч (прошлая — "
+            f"{datetime.fromtimestamp(last, timezone.utc):%d.%m %H:%M} UTC): кто входил в пятёрку за это время, неизвестно — "
+            "в этом часе только история пятёрки, сделок нет")
     for rank, (v, c, fs) in enumerate(top, 1):
         prev = hist.get(c); hist[c] = T
-        if prev is not None and T - prev <= KT_NEW_H * 3600:
-            continue                                             # была в пятёрке за 7 суток
+        if gap or (prev is not None and T - prev <= KT_NEW_H * 3600):
+            continue                                             # была в пятёрке за 7 суток (или час после перерыва)
         note = (f"{c}: {rank}-е место по обороту Upbit + Bithumb за 24 ч ({v / 1e6:.1f} млн $), в пятёрке впервые за 7 суток "
                 "(10 постоянных лидеров не считаются)")
         if T - since < KT_WARM_H * 3600:
@@ -2400,10 +2630,8 @@ def kr_top_rule(state):
         if on and T - on < 86400:
             log("КОРЕЯ ТОП", fs, note + f" — фьючерс запущен {(T - on) / 3600:.0f} ч назад, моложе суток, пропуск")
             continue
-        was = _virt_is_open(state, "virtual_KT", fs)
-        m = trader.virt_open(state, "virtual_KT", fs, "KT", note)
-        opened = not was and _virt_is_open(state, "virtual_KT", fs)
-        log("КОРЕЯ ТОП", fs, note + (" → шорт 🔝" if opened else " — сделка не открыта (уже есть, кулдаун 7 суток или нет цены)"))
+        m = _top_open(state, "kt", "virtual_KT", "KT", "КОРЕЯ ТОП", "🔝",
+                      {"T": T, "c": c, "fs": fs, "note": note, "prev": prev})
         if m:
             msgs.append(m)
     for c in [c for c, t in hist.items() if T - t > (KT_NEW_H + 24) * 3600]:
@@ -2458,24 +2686,36 @@ def retail_top_rule(state):
     монеты с бессрочным фьючерсом Binance. Монета в пятёрке списка, которой в ней не было 7 суток, фьючерс запущен
     не меньше суток назад, у монеты не было входа 🔝 за 7 суток (для пар к лире — ещё и входов 🔝, 🛒, 🇰🇷 за прошлые
     сутки) → виртуальный шорт, тейк 10 / стоп 25 / 48 ч, одна сделка на монету за 7 суток. Первые 7 суток после запуска
-    правила — только история пятёрок (state["rt"][список]: монета → последний час в пятёрке). Возвращает сообщения для чата."""
+    правила — только история пятёрок (state["rt"][список]: монета → последний час в пятёрке). После перерыва в проверках
+    дольше KT_GAP_H часов первый час тоже только записывает пятёрки; вход, которому не хватило цены Binance, повторяется
+    в следующих проходах — как у 🔝 (_top_open, _top_again). Возвращает сообщения для чата."""
+    msgs = _top_again(state, "rt", "virtual_RT", "RT", "ВНИМАНИЕ РОЗНИЦЫ", "👀")
     T = candle_due(state, "rt_last_T", "ВНИМАНИЕ РОЗНИЦЫ", step=3600)
     if T is None:
-        return []
+        return msgs
     if state.get("kt_last_T") != T:
-        return candle_retry("rt_last_T", "🔝 ещё не проверил этот час")
+        candle_retry("rt_last_T", "🔝 ещё не проверил этот час")
+        return msgs
     per, why = _kt_fetch()
     if per is None:
-        return candle_retry("rt_last_T", why)
+        candle_retry("rt_last_T", why)
+        return msgs
     tv, why = _rt_try_volumes()
     if tv is None:
-        return candle_retry("rt_last_T", why)
+        candle_retry("rt_last_T", why)
+        return msgs
     trader.contract("BTC")                                       # загружает список бессрочных контрактов USDT
     if not trader._contracts:
-        return candle_retry("rt_last_T", "Binance не отдал список контрактов")
+        candle_retry("rt_last_T", "Binance не отдал список контрактов")
+        return msgs
+    last = state.get("rt_last_T")                                # прошлый проверенный час — пока не затёрт отметкой этого
     candle_done(state, "rt_last_T", T)
     st = state.setdefault("rt", {}); since = st.setdefault("since", T)
-    msgs = []
+    gap = last is not None and T - last > KT_GAP_H * 3600
+    if gap:
+        log("ВНИМАНИЕ РОЗНИЦЫ", f"перерыв в проверках {(T - last) / 3600:.0f} ч (прошлая — "
+            f"{datetime.fromtimestamp(last, timezone.utc):%d.%m %H:%M} UTC): кто входил в пятёрки за это время, неизвестно — "
+            "в этом часе только история пятёрок, сделок нет")
     for lst, vol in (("upbit", per.get("upbit") or {}), ("bithumb", per.get("bithumb") or {}), ("try", tv)):
         hist = st.setdefault(lst, {})
         rows = sorted(((v, c, fs) for c, v in vol.items() if c not in RT_MAJORS[lst] and c not in RT_STABLE and (fs := _fut_sym(c))),
@@ -2485,8 +2725,8 @@ def retail_top_rule(state):
             + ", ".join(f"{c} {v / 1e6:.1f} млн $" for v, c, _ in top))
         for rank, (v, c, fs) in enumerate(top, 1):
             prev = hist.get(c); hist[c] = T
-            if prev is not None and T - prev <= RT_NEW_H * 3600:
-                continue                                         # была в пятёрке списка за 7 суток
+            if gap or (prev is not None and T - prev <= RT_NEW_H * 3600):
+                continue                                         # была в пятёрке списка за 7 суток (или час после перерыва)
             note = (f"{c}: {rank}-е место по обороту {RT_NAME[lst]} за 24 ч ({v / 1e6:.1f} млн $), в пятёрке впервые "
                     "за 7 суток (10 постоянных лидеров списка не считаются)")
             if T - since < RT_WARM_H * 3600:
@@ -2505,11 +2745,8 @@ def retail_top_rule(state):
                 if hit:
                     log("ВНИМАНИЕ РОЗНИЦЫ", fs, note + f" — за прошлые сутки был вход {' '.join(hit)}, пропуск")
                     continue
-            was = _virt_is_open(state, "virtual_RT", fs)
-            m = trader.virt_open(state, "virtual_RT", fs, "RT", note)
-            opened = not was and _virt_is_open(state, "virtual_RT", fs)
-            log("ВНИМАНИЕ РОЗНИЦЫ", fs, note + (" → шорт 👀" if opened else
-                                               " — сделка не открыта (уже есть, кулдаун 7 суток или нет цены)"))
+            m = _top_open(state, "rt", "virtual_RT", "RT", "ВНИМАНИЕ РОЗНИЦЫ", "👀",
+                          {"T": T, "c": c, "fs": fs, "note": note, "prev": prev, "lst": lst})
             if m:
                 msgs.append(m)
         for c in [c for c, t in hist.items() if T - t > (RT_NEW_H + 24) * 3600]:
@@ -2585,6 +2822,10 @@ def open9_rule(state):
                 + f", фьючерс Binance {fut / 1e6:.2f} млн $)")
         if share < O9_SHARE:
             log("9 УТРА", s, note + " — доля Кореи меньше 20%, сделки нет")
+            continue
+        odd = _kr_namesake(s, coin, c, [e for e, v in vols.items() if v], T)   # тикер тот же, а монета в Корее другая
+        if odd:
+            log("9 УТРА", s, note + f" — {odd}: сделки нет")
             continue
         on = (trader.contract(s) or {}).get("onboard") or 0
         if on and T - on < 86400:
