@@ -134,8 +134,9 @@ for cmd in (["journalctl", "--user", "-u", "margin-autoupdate"], ["journalctl", 
         break
 au = [ln for ln in au.splitlines() if re.search(r"autoupdate:|Failed|failed|error|ошибк|fatal|Permission", ln)]
 p(f"журнал автообновления за 3 суток (строк с итогом или ошибкой: {len(au)}):")
-for ln in au[-30:]:
-    p("  " + ln[:300])
+for ln in au[-30:]:                                 # строка journalctl: «время имя-сервера процесс[pid]: сообщение» — в выгрузку
+    m = re.match(r"^(\S+)\s+\S+\s+[^:]+:\s?(.*)$", ln)   # идут только время и сообщение: имя сервера в чат не попадает
+    p("  " + (f"{m.group(1)[:19]} {m.group(2)}" if m else "(строка журнала без времени — пропущена)")[:300])
 
 # ---------------------------------------------------------------- виртуальные журналы: одна строка на сигнал
 p()
