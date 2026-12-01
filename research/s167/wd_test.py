@@ -209,7 +209,7 @@ check({pad(B1), pad(B2)} == CALLS["logs"][-1][2] if CALLS["logs"] else False,
       "в запросе переводов — только адреса Binance, без «Wintermute Deposit»")
 h0 = HEAD[0]
 check(state["wd"]["block"] == h0 - scanner.WD_CONF and CALLS["logs"][-1][0] == h0 - scanner.WD_CONF - 9,
-      "первый опрос — последние 10 блоков с отставанием 3 блока")
+      f"первый опрос — последние 10 блоков с отставанием {scanner.WD_CONF} блоков")
 # 3. переводы
 t_a = CLOCK[0] + 60
 HEAD[0] += 10; b = HEAD[0] - scanner.WD_CONF
