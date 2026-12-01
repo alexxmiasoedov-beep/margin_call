@@ -1,0 +1,20 @@
+(draft is assembled in the final message; this file only lists evidence scripts)
+probe1.py probe2.py — futures/data returns the NEWEST `limit` rows of [startTime, endTime]; page 2 of the bot → HTTP 400 -1130
+probe3.py probe4.py — archive row X == API OI/LSR row X; taker archive row X == API row X-5m; start==end taker request returns X-10m
+probe5.py — bapi history-interest-rate: daily 00:00 record + changes, snapped to whole days, may include records after endTime
+probe6.py — CMC listing shape, OKX C2C shape, frankfurter shape, futures/data startTime older than 30 d → HTTP 400
+probe_ticks*.py — Upbit `to`/daysAgo in UTC, Bithumb in KST; Upbit identical-looking distinct trades; Bithumb sequential_id = ts*10000 (non-unique), cursor strictly-less
+live_metrics.py — REAL scanner._c4_metrics on live responses → (None, None) for BTC, DOGE
+live_smoke.py — REAL klines/funding/rates/c4_features on live responses with a corrected metrics loader
+live_basket.py live_channel.py live_panel.py live_ticks.py — real basket, channel parser, panel backfill/gap, tick recorder on live sources
+harness.py repro_metrics.py repro_reentry.py sim_reentry.py sim_fix.py repro_nan.py repro_misc.py repro_ticks.py check_notrade.py — mocked reproductions
+fid_real.py (+ fid_real.out) fid_metrics.py check_thresholds.py proxy_persist.py — independent fidelity on real data
+probe_fund_lag.py/.out probe_tme_lag.py/.out — timing at the 08:00 UTC grid mark
+replay_c4.py replay_c4_fix.py replay_c4_fail.py — REAL c4_rule + virt_manage loop replayed on archive data (run from fid/): decisions vs research votes, blocked re-entries, proposed fix, retries under failures
+live_recorders.py live_ticks.py live_ticks2.py probe_bithumb_cursor.py — recorders on live sources
+f4_windows.py — partial (backtest cache) vs full (live) 30-day windows for position z-scores on one sporadic coin (run from fid/)
+probe_empty_posts.py repro_backfill_stall.py — channel 30.10–02.11 (no table-less posts found); backfill stall on a long table-less run (mock)
+repro_isolation.py — exception isolation in cycle/scan (mock)
+check_pool.py — loan pool recorder logic with mocked responses
+RESULT probe_fund_lag.out: funding record of T present at T+5 s for 8 h / 4 h / 1 h symbols (08:00 UTC 01.12.2026)
+RESULT probe_tme_lag.out: last pre-T channel post visible on t.me/s at T+63 s
