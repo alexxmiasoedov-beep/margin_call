@@ -26,7 +26,7 @@ def check(cond, what):
 PX = {"AAA": 0.05, "BBB": 1.0, "CCC": 2.0, "BTC": 90000.0}
 trader.mark_price = lambda sym: PX.get(sym)
 trader.funding_hourly = lambda sym: None
-state = {"ul": {"circ": {"AAA": 1e9, "BBB": 1e6}}}
+state = {"ul": {"circ": {"AAA": 1e9, "BBB": 1e6}}}                # таблица старого вида: фьючерс → монет в обращении
 
 # 1. крупная монета: 50 млн $ ≥ 30 млн $ — входят 🏦, 🏦³ и 🏦ᵐ, одной строкой
 m = scanner._bf_open(state, "AAA", "заметка", 0.05)
@@ -35,8 +35,8 @@ check(keys("virtual_BF") == ["AAA"] and keys("virtual_BF3") == ["AAA"] and keys(
 check(len(m) == 1 and "🏦³ тот же шорт" in m[0] and "🏦ᵐ тот же шорт (капитализация свободного оборота 50 млн $)" in m[0],
       "AAA: одно сообщение с двумя двойниками")
 t = state["virtual_BFM"]["trades"][0]
-check(t["sl_pct"] == 100 and t["tp_pct"] is None and t["hold_h"] == 168 and t["lev"] == 1 and t.get("hedge_sym") == "BTC",
-      "🏦ᵐ: стоп +100%, без тейка, 7 суток, плечо ×1, хедж BTC")
+check(t["sl_pct"] == 100 and t["tp_pct"] is None and t["hold_h"] == 167.75 and t["lev"] == 1 and t.get("hedge_sym") == "BTC",
+      "🏦ᵐ: стоп +100%, без тейка, 7 суток без 15 мин (закрытие до отбора 7-го дня), плечо ×1, хедж BTC")
 
 # 2. мелкая монета: 1 млн $ < 30 млн $ — 🏦ᵐ без входа
 m = scanner._bf_open(state, "BBB", "заметка", 1.0)

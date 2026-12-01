@@ -89,9 +89,12 @@ MK.update(AAA=(0.06, 7e6, 2e6, 1e6))
 msgs = at(0, 1, 5)
 o9, o24 = trades("virtual_O9"), trades("virtual_O924")
 check(len(o9) == 1 and len(o24) == 1 and o24[0]["sym"] == "AAA", "01:05 — шорт AAA и в ⏰, и в ⏰²⁴")
-check(o24 and o24[0]["tp"] is None and abs(o24[0]["sl"] - 1.06 * 1.1) < 1e-9 and o24[0]["hold_h"] == 23.75 and o24[0]["lev"] == 1,
-      "⏰²⁴: вход по закрытию в 01:00, без тейка, стоп +10%, срок 23 ч 45 мин")
-check(o9 and o9[0]["tp_pct"] == 10 and o9[0]["sl_pct"] == 25 and o9[0]["hold_h"] == 48, "⏰ не изменился: тейк 10 / стоп 25, 48 ч")
+check(o24 and o24[0]["tp"] is None and abs(o24[0]["sl"] - 1.06 * 1.1) < 1e-9 and o24[0]["lev"] == 1
+      and abs(o24[0]["opened"] + o24[0]["hold_h"] * 3600 - (DAY0 + 3600 + 23.75 * 3600)) < 60,
+      "⏰²⁴: вход по закрытию в 01:00, без тейка, стоп +10%, срок — до 00:45 UTC следующих суток")
+check(o9 and o9[0]["tp_pct"] == 10 and o9[0]["sl_pct"] == 25
+      and abs(o9[0]["opened"] + o9[0]["hold_h"] * 3600 - (DAY0 + 3600 + 47.75 * 3600)) < 60,
+      "⏰: тейк 10 / стоп 25, срок — до 00:45 UTC через двое суток")
 check(len(msgs) == 1 and "⏰²⁴ тот же шорт" in msgs[0] and msgs[0].startswith("⏰"),
       "совместный вход — одна строка к сообщению ⏰, отдельного сообщения нет")
 
@@ -105,7 +108,7 @@ for t in trades("virtual_O9") + trades("virtual_O924"):
     t["v_chk"] = 0
 msgs = trader.virt_manage(state)
 t24 = trades("virtual_O924")[0]
-check(t24.get("closed") and t24.get("reason") == "выход по времени (23.75 ч)", f"⏰²⁴ закрыт по времени: {t24.get('reason')}")
+check(t24.get("closed") and str(t24.get("reason")).startswith("выход по времени (23."), f"⏰²⁴ закрыт по времени: {t24.get('reason')}")
 check(not trades("virtual_O9")[0].get("closed"), "⏰ через сутки ещё открыт (48 ч)")
 check(any(m.startswith("⏰²⁴") for m in msgs), "закрытие ⏰²⁴ — своим сообщением")
 

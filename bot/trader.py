@@ -290,15 +290,36 @@ def funding_paid(sym, since, until=None):
 
 
 def funding_rates(sym, since):
-    """Начисления фандинга с момента since: [(время, ставка в пересчёте на 8 ч)]; None, если Binance не ответил."""
-    j = _request("GET", "/fapi/v1/fundingRate", {"symbol": f"{sym}USDT", "startTime": int(since * 1000), "limit": 1000}, signed=False)
+    """Начисления фандинга с момента since: [(время, ставка в пересчёте на 8 ч)]; None, если Binance не ответил.
+    Интервал начисления — шаг до предыдущего начисления (Binance переводит монеты 8 → 4 → 1 ч и обратно; деление всех
+    прошлых ставок на НЫНЕШНИЙ интервал завышало их в 2–8 раз после смены). Запрос — с запасом 9 ч назад, чтобы у первого
+    начисления после since был предыдущий; у самого первого начисления фьючерса — шаг до следующего, а если оно одно —
+    нынешний интервал."""
+    j = _request("GET", "/fapi/v1/fundingRate", {"symbol": f"{sym}USDT", "startTime": int((since - 9 * 3600) * 1000), "limit": 1000},
+                 signed=False)
     if not isinstance(j, list):
         return None
-    iv = funding_interval_h(sym)
     try:
-        return [(int(x["fundingTime"]) // 1000, float(x["fundingRate"]) / iv * 8) for x in j]
+        rows = sorted((int(x["fundingTime"]) // 1000, float(x["fundingRate"])) for x in j)
     except (KeyError, TypeError, ValueError):
         return None
+    out = []
+    for i, (t, r) in enumerate(rows):
+        if t < since:
+            continue
+        gap = (t - rows[i - 1][0]) if i > 0 else (rows[1][0] - t) if len(rows) > 1 else funding_interval_h(sym) * 3600
+        iv = min(8.0, max(1.0, float(round(gap / 3600))))     # шаг начислений — целые часы от 1 до 8
+        out.append((t, r / iv * 8))
+    return out
+
+
+def funding_last8(sym, at=None):
+    """Ставка последнего начисления фандинга не позже at (по умолчанию — сейчас) в пересчёте на 8 ч; None — нет данных.
+    Это ставка, по которой считались бэктесты фильтров (🏦, 📢, 🆕); premiumIndex.lastFundingRate — прогноз следующего."""
+    at = time.time() if at is None else at
+    fr = funding_rates(sym, at - 2 * 86400)
+    fr = [x for x in fr or [] if x[0] <= at + 60]
+    return fr[-1][1] if fr else None
 
 
 def taker_lsr(sym):
@@ -988,7 +1009,8 @@ VIRTUALS = {
                     "icon": "🇰🇷⭐", "params": lambda fh: (7.0, 20.0), "own": True, "cooldown_h": 24, "pause_h": 0.0},
     # турецкий набег (research/s2/ВЫВОДЫ.md, бэктест за 2 года): свой сигнал на закрытии 15-мин свечи (scanner.turkey_rule)
     "virtual_TR": {"title": "турецкий набег: доля пары к лире за час ≥ 10% и в 3+ раза выше обычной, рост за 4 ч ≥ 10%; тейк 10 / стоп 15",
-                   "icon": "🇹🇷", "params": lambda fh: (10.0, 15.0), "own": True, "cooldown_h": 48, "hold_h": 24.0},
+                   "icon": "🇹🇷", "params": lambda fh: (10.0, 15.0), "own": True, "cooldown_h": 48, "pause_h": 0.0,
+                   "hold_h": 24.0},                          # pause_h 0: в бэктесте (s2/rush.py) паузы после стопа нет
     # памп без розницы — ЛОНГ (research/s5/ВЫВОДЫ.md, бэктест за 2 года): свой сигнал на закрытии 15-мин свечи (scanner.korea_rule)
     "virtual_L": {"title": "памп без розницы (ЛОНГ): памп +15% за ≤ 2 ч из покоя, спот Binance < 12% объёма за час, Корея < 20%, "
                            "лира < 10%; тейк 30 / стоп 15", "icon": "🟩", "params": lambda fh: (30.0, 15.0), "own": True,
@@ -1029,13 +1051,15 @@ VIRTUALS = {
                             "(фьючерс старше 30 суток, объём ≥ 10 млн $/сут, фандинг не дешевле −0,1%/8 ч), из них 5 самых "
                             "волатильных; шорт на 7 суток без тейка, стоп +100%, плечо ×1",
                    "icon": "🏦", "params": lambda fh: (None, 100.0), "own": True, "cooldown_h": 0, "pause_h": 0.0,
-                   "hold_h": 168.0, "lev": 1, "hedge": "BTC", "hedge_balance": True},
+                   "hold_h": 167.75, "lev": 1, "hedge": "BTC", "hedge_balance": True},   # 7 сут без 15 мин: сделка закрыта до
+                                                             # отбора 7-го дня, и монета может войти снова, как в бэктесте (s10);
+                                                             # правило задаёт срок до 00:45 UTC (borrow_factor_rule)
     # то же, что 🏦, но стоп +300% (research/s13/ВЫВОДЫ.md: стоп +100% срезает сквизы, которые к концу недели обычно
     # откатываются; бэктест за 19 месяцев — +27,4 USDT против +19,7). Входы — тот же набор в 01:00 UTC. twin: закрытие
     # той же монеты в том же проходе — строкой к сообщению 🏦, в /virtual — итог 🏦 за то же время
     "virtual_BF3": {"title": "фактор займа, те же входы, что у 🏦, но стоп +300%: шорт на 7 суток без тейка, плечо ×1",
                     "icon": "🏦³", "params": lambda fh: (None, 300.0), "own": True, "cooldown_h": 0, "pause_h": 0.0,
-                    "hold_h": 168.0, "lev": 1, "hedge": "BTC", "twin": "virtual_BF", "hedge_balance": True},
+                    "hold_h": 167.75, "lev": 1, "hedge": "BTC", "twin": "virtual_BF", "hedge_balance": True},
     # двойник 🏦 без мелких монет (research/s98/ВЫВОДЫ.md, по «да» владельца 17.11.2026): у 🏦 монеты с капитализацией
     # свободного оборота < 28 млн $ дали −2,79% на сделку против +4,18% у остальных (t ≈ 3,2, обе половины); найдено после
     # расчёта — двойник для живой проверки. Те же входы, что у 🏦 (scanner._bf_open), кроме монет < 30 млн $; нет данных — вход
@@ -1043,7 +1067,7 @@ VIRTUALS = {
                              "оборота (монеты в обращении CoinMarketCap × цена) меньше 30 млн $; шорт на 7 суток без тейка, "
                              "стоп +100%, плечо ×1",
                     "icon": "🏦ᵐ", "params": lambda fh: (None, 100.0), "own": True, "cooldown_h": 0, "pause_h": 0.0,
-                    "hold_h": 168.0, "lev": 1, "hedge": "BTC", "twin": "virtual_BF", "hedge_balance": True},
+                    "hold_h": 167.75, "lev": 1, "hedge": "BTC", "twin": "virtual_BF", "hedge_balance": True},
     # первый займ свежего токена (research/s12/ВЫВОДЫ.md, стратегия A): scanner.newtoken_rule
     "virtual_NT": {"title": "первый займ свежего токена: монета впервые в маржинальном канале, спотовый листинг Binance ±10 суток, "
                             "через 24 ч после первого поста (фандинг не дешевле −0,1%/8 ч); шорт на 21 сутки без тейка, стоп +60%, "
@@ -1078,7 +1102,10 @@ VIRTUALS = {
     # всплески в другие часы — около нуля): scanner.open9_rule. Одна сделка на монету в сутки
     "virtual_O9": {"title": "9 утра: фьючерс за час открытия дня Upbit (00–01 UTC) вырос на ≥ 5% при доле Upbit + Bithumb "
                             "≥ 20% оборота часа → шорт; тейк 10 / стоп 25, 48 ч",
-                   "icon": "⏰", "params": lambda fh: (10.0, 25.0), "own": True, "cooldown_h": 24, "pause_h": 0.0, "lev": 1},
+                   "icon": "⏰", "params": lambda fh: (10.0, 25.0), "own": True, "cooldown_h": 20, "pause_h": 0.0,
+                   "hold_h": 47.75, "lev": 1},               # срок 47 ч 45 мин и кулдаун 20 ч: сделка закрыта до проверки через
+                                                             # двое суток, вход на следующий день после тейка или стопа не зависит
+                                                             # от секунд прохода; правило задаёт срок до 00:45 UTC (open9_rule)
     # двойник ⏰ с выходом через сутки (research/s277/ВЫВОДЫ.md, по «да» владельца 01.12.2026): те же входы, что у ⏰
     # (scanner.open9_rule открывает оба), шорт 24 ч без тейка, стоп +10% — по трём периодам +0,80 / +1,64 / +1,32% на сделку
     # (вместе t 3,9, с хеджем индексом альтов t 4,6); на 2024–2026 гг. 34,5 сделки в месяц, t 3,8, половины +1,32 / +1,33%,
@@ -1179,7 +1206,7 @@ VIRTUALS = {
                    "icon": "🗳", "params": lambda fh: (None, 10.0), "own": True, "cooldown_h": 0, "pause_h": 0.0,
                    "hold_h": 4.0, "lev": 1, "hedge": "BTC", "hedge_balance": True, "alt_hedge": True, "batch": True},
 }
-VIRT = {"hold_h": 48.0, "pause_h": 48.0, "start_balance": 20.0,   # стартовый капитал журнала, USDT
+VIRT = {"hold_h": 48.0, "pause_h": 48.0, "cool_tol_s": 600, "start_balance": 20.0,   # стартовый капитал журнала, USDT
         "check_s": 300}                                             # свечи открытых сделок докачиваются раз в 5 мин
 
 
@@ -1294,7 +1321,9 @@ def virt_open(state, key, sym, rule, note, price=None, hold_h=None):
     mine = [t for t in v["trades"] if t["sym"] == sym]
     if any(not t.get("closed") for t in mine):
         return None
-    if any(now - t["opened"] < cfg.get("cooldown_h", 0) * 3600 for t in mine):
+    # допуск VIRT["cool_tol_s"]: правила идут по сетке (15 мин, час, сутки), а вход отмечается секундой прохода — без
+    # допуска повтор сигнала ровно через срок кулдауна (в бэктестах он разрешён) зависел бы от того, какой проход быстрее
+    if any(now - t["opened"] < cfg.get("cooldown_h", 0) * 3600 - VIRT["cool_tol_s"] for t in mine):
         return None
     if any(t.get("reason") == "стоп" and now - t["closed"] < pause * 3600 for t in mine if t.get("closed")):
         return f"{cfg['icon']} {sym}: сигнал {rule}, но пропуск — виртуальный стоп меньше {pause:g} ч назад"

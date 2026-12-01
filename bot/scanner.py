@@ -1577,21 +1577,37 @@ def bf_pick(cnt, T, fut, kl, fund):
 BFM_CAP = 30e6         # 🏦ᵐ: без входа при капитализации свободного оборота (монеты в обращении CMC × цена) < 30 млн $ (s98)
 
 
-def _bf_open(state, fs, note, px):
+def _bfm_cap(state, fs, px):
+    """Капитализация свободного оборота монеты фьючерса fs, $: монеты в обращении CoinMarketCap × цена монеты (цена
+    фьючерса / множитель: у 1000PEPE цена — за 1000 монет). В таблице state["ul"]["circ"] — кандидаты [монет, цена CMC,
+    множитель] по всем монетам CMC с этим тикером; берётся та, чья цена сходится с ценой фьючерса (0,8–1,25, как у 🔓).
+    None — нет данных (тогда 🏦ᵐ входит, как раньше)."""
+    row = (state.get("ul", {}).get("circ") or {}).get(fs)
+    if not row or not px:
+        return None
+    if isinstance(row, (int, float)):                         # таблица старого вида — до следующей суточной загрузки списка
+        return float(row) * px / _wd_base(fs)[1]
+    best = None
+    for cs, cpx, mult in row:
+        if cs > 0 and cpx > 0 and mult > 0 and UL_PX[0] <= px / mult / cpx <= UL_PX[1]:
+            best = max(best or 0.0, cs * px / mult)
+    return best
+
+
+def _bf_open(state, fs, note, px, hold_h=None):
     """Вход 🏦 и его двойников: 🏦³ (те же входы, стоп +300%) и 🏦ᵐ (те же входы, кроме монет с капитализацией свободного
     оборота меньше 30 млн $; монеты в обращении — список разлоков CoinMarketCap, state["ul"]["circ"]; нет данных — вход).
     Совместный вход — одной строкой к сообщению 🏦. Возвращает сообщения для чата."""
     def is_open(key):
         return any(t["sym"] == fs and not t.get("closed") for t in state.get(key, {}).get("trades", []))
-    circ = (state.get("ul", {}).get("circ") or {}).get(fs)
-    cap = circ * px if circ and px else None
+    cap = _bfm_cap(state, fs, px)
     cnote = (f"капитализация свободного оборота {cap / 1e6:.0f} млн $" if cap is not None
              else "капитализация свободного оборота: нет данных CoinMarketCap")
     small = cap is not None and cap < BFM_CAP
     was = is_open("virtual_BF"), is_open("virtual_BF3"), is_open("virtual_BFM")
-    m = trader.virt_open(state, "virtual_BF", fs, "BF", note, price=px)
-    m3 = trader.virt_open(state, "virtual_BF3", fs, "BF", note, price=px)          # 🏦³: те же входы, стоп +300%
-    mm = None if small else trader.virt_open(state, "virtual_BFM", fs, "BF", f"{note}; {cnote}", price=px)
+    m = trader.virt_open(state, "virtual_BF", fs, "BF", note, price=px, hold_h=hold_h)
+    m3 = trader.virt_open(state, "virtual_BF3", fs, "BF", note, price=px, hold_h=hold_h)   # 🏦³: те же входы, стоп +300%
+    mm = None if small else trader.virt_open(state, "virtual_BFM", fs, "BF", f"{note}; {cnote}", price=px, hold_h=hold_h)
     new = (not was[0] and is_open("virtual_BF"), not was[1] and is_open("virtual_BF3"), not was[2] and is_open("virtual_BFM"))
     log("ФАКТОР ЗАЙМА", fs, note + ("" if new[0] else " — 🏦 уже открыта") + ("" if new[1] else "; 🏦³ уже открыта")
         + (f"; 🏦ᵐ без входа: {cnote} — меньше {BFM_CAP / 1e6:.0f} млн $" if small
@@ -1665,7 +1681,10 @@ def borrow_factor_rule(state):
         if not isinstance(j, list) or (j and int(j[-1][0]) // 1000 != T - 900):
             return None
         return j
-    top, keep, miss = bf_pick(cnt, T, fut, kl, trader.funding_hourly)
+    def fund(fs):                                            # фандинг для фильтра — последнее начисление не позже 00:00 UTC,
+        f8 = trader.funding_last8(fs, day0)                  # как в бэктесте (s10), в пересчёте на час; прогнозная ставка
+        return f8 / 8 if f8 is not None else None            # следующего начисления давала другой набор монет
+    top, keep, miss = bf_pick(cnt, T, fut, kl, fund)
     if miss and not last:
         log("ФАКТОР ЗАЙМА", f"{day}: Binance не отдал свечи {', '.join(miss)} — повтор через 5 мин")
         return []
@@ -1678,7 +1697,9 @@ def borrow_factor_rule(state):
     for c, fs, k, v7, vola, f8, px in keep:
         note = (f"в канале {k / n * 100:.0f}% постов за 7 суток ({k} из {n}, место {rank[c]}), объём {v7 / 1e6:.0f} млн $/сут, "
                 f"волатильность {vola * 100:.1f}%/сут, фандинг " + (f"{f8 * 100:+.3f}%/8 ч" if f8 is not None else "нет данных"))
-        msgs += _bf_open(state, fs, note, px)
+        # срок — до 00:45 UTC седьмых суток: к отбору 7-го дня сделка закрыта, и монета может войти снова (как в бэктесте)
+        msgs += _bf_open(state, fs, note, px,
+                         hold_h=round(trader.VIRTUALS["virtual_BF"]["hold_h"] + (T - time.time()) / 3600, 2))
     if not msgs:
         return []
     return [f"🏦 Фактор займа на {day}: 5 самых волатильных из 10 монет, чаще всех бывших в маржинальном канале за 7 суток\n"
@@ -1713,10 +1734,10 @@ def _listing_coins(title):
 
 def _ann_kind(title):
     """Тип объявления по заголовку: MT — Monitoring Tag, DL — делистинг спота, FD — делистинг фьючерса; иначе None."""
-    if re.search(r"Monitoring Tag", title) and re.search(r"Include", title):
-        return "MT"
-    if re.search(r"^Binance Will Delist", title):
-        return "DL"
+    if re.search(r"Extend the Monitoring Tag to\b", title) or (re.search(r"Monitoring Tag", title) and re.search(r"Include", title)):
+        return "MT"                                          # «…to Include X, Y» и «…to X» (без Include)
+    if re.search(r"^Binance Will Delist\b", title) or re.search(r"Vote to Delist Results and Will Delist\b", title):
+        return "DL"                                          # и «Binance Announced … Vote to Delist Results and Will Delist X, Y on …»
     if re.search(r"Futures Will Delist", title):
         return "FD"
     return None
@@ -1725,18 +1746,25 @@ def _ann_kind(title):
 def _delist_coins(art):
     """Монеты из объявления о делистинге спота / фьючерса или Monitoring Tag ([] — не нашлись)."""
     t = art["title"]; kind_ = _ann_kind(t)
-    if kind_ == "FD":
-        syms = re.findall(r"\b([A-Z0-9]{2,20})USDT\b", t)
+    if kind_ == "FD":                                        # тикер — от одной буквы (фьючерсы A, B, G, S, T, W…)
+        syms = re.findall(r"\b([A-Z0-9]{1,20})USDT\b", t)
         for _ in range(0 if syms else 3):                    # «Multiple … Contracts» — список в тексте объявления
             d = _ann_get(ANN_DETAIL.format(code=art["code"]))
             if isinstance(d, dict):
-                syms = re.findall(r"\b([A-Z0-9]{2,20})USDT\b", re.sub(r"<[^>]+>", " ", str(d.get("body") or "")))
+                syms = re.findall(r"\b([A-Z0-9]{1,20})USDT\b", re.sub(r"<[^>]+>", " ", str(d.get("body") or "")))
                 break
             time.sleep(3)
         return sorted(set(syms))
-    m = (re.search(r"Include (.+?) on \d", t) or re.search(r"Include (.+)$", t)) if kind_ == "MT" else \
-        re.search(r"Delist (.+?) on \d", t) if kind_ == "DL" else None
-    return [c.strip() for c in re.split(r",|&| and ", m.group(1)) if c.strip()] if m else []
+    if kind_ == "MT":
+        m = (re.search(r"Monitoring Tag to (?:Include )?(.+?)(?: on \d|$)", t)
+             or re.search(r"Include (.+?)(?: on \d|$)", t))
+        # в том же заголовке бывает «…, Remove the Monitoring Tag for X & Y, and Remove the Seed Tag for Z» — с этих монет
+        # метку СНИМАЮТ, в шорт они не идут: список обрезается на первом Remove
+        part = re.split(r",?\s*(?:and\s+)?Remove\b", m.group(1))[0] if m else ""
+    else:
+        m = re.search(r"Will Delist (.+?) on \d", t) if kind_ == "DL" else None
+        part = m.group(1) if m else ""
+    return [c for c in (x.strip() for x in re.split(r",|&| and ", part)) if re.fullmatch(r"[A-Z0-9]{1,20}", c)]
 
 
 def ann_poll(state, every=55):
@@ -1808,9 +1836,9 @@ def announce_rule(state, new):
             if not fs:
                 skip.append(f"{c} (нет фьючерса)")
                 continue
-            fh = trader.funding_hourly(fs)
-            if fh is not None and fh * 8 < AN_FUND_MIN:
-                skip.append(f"{fs} (фандинг {fh * 8 * 100:+.3f}%/8 ч)")
+            f8 = trader.funding_last8(fs)                    # последнее начисление, как в бэктесте (не прогноз следующего)
+            if f8 is not None and f8 < AN_FUND_MIN:
+                skip.append(f"{fs} (фандинг {f8 * 100:+.3f}%/8 ч)")
                 continue
             note = f"{name}: «{a['title']}», опубликовано {age:.0f} мин назад"
             m = trader.virt_open(state, "virtual_AN", fs, kind_, note)
@@ -2111,7 +2139,8 @@ def newtoken_rule(state):
         fs = None if why else _fut_sym(c)
         if not why and not fs:
             why = "нет фьючерса Binance"
-        fh = trader.funding_hourly(fs) if fs else None
+        f8 = trader.funding_last8(fs) if fs else None        # последнее начисление, как в бэктесте (не прогноз следующего)
+        fh = f8 / 8 if f8 is not None else None
         if not why and fh is not None and fh * 8 < NT_FUND_MIN:
             why = f"фандинг {fh * 8 * 100:+.3f}%/8 ч дешевле −0,1%"
         done[c] = now
@@ -2562,8 +2591,11 @@ def open9_rule(state):
             log("9 УТРА", s, note + f" — фьючерс запущен {(T - on) / 3600:.0f} ч назад, моложе суток, пропуск")
             continue
         was = _virt_is_open(state, "virtual_O9", s), _virt_is_open(state, "virtual_O924", s)
-        m = trader.virt_open(state, "virtual_O9", s, "O9", note, price=c)
-        m24 = trader.virt_open(state, "virtual_O924", s, "O9", note, price=c)        # ⏰²⁴: выход через сутки, стоп 10%
+        left = (T - time.time()) / 3600                                             # срок — до 00:45 UTC, а не от секунды входа:
+        m = trader.virt_open(state, "virtual_O9", s, "O9", note, price=c,           # сделка закрыта до проверки того же часа
+                             hold_h=round(trader.VIRTUALS["virtual_O9"]["hold_h"] + left, 2))
+        m24 = trader.virt_open(state, "virtual_O924", s, "O9", note, price=c,       # ⏰²⁴: выход через сутки, стоп 10%
+                               hold_h=round(trader.VIRTUALS["virtual_O924"]["hold_h"] + left, 2))
         new = not was[0] and _virt_is_open(state, "virtual_O9", s), not was[1] and _virt_is_open(state, "virtual_O924", s)
         log("9 УТРА", s, note + (" → шорт ⏰" if new[0] else " — сделка не открыта (уже есть, кулдаун или нет цены)")
             + ("; шорт ⏰²⁴" if new[1] else "; ⏰²⁴ не открыта (уже есть, кулдаун или нет цены)"))
@@ -2620,9 +2652,11 @@ def _ul_listing():
         if not rows:
             break
         try:
-            pages = math.ceil(int(d.get("totalCount") or 0) / 100)
+            total = int(d.get("totalCount") or 0)
         except (TypeError, ValueError):
-            pages = page + 1
+            total = 0
+        # totalCount не пришёл — читаем дальше, пока страницы полные (раньше список молча обрывался на первой странице)
+        pages = math.ceil(total / 100) if total > 0 else (page + 1 if len(rows) >= 100 else page)
         for r in rows:
             try:
                 coin, cid = str(r["symbol"]).strip().upper(), int(r["cryptoId"])
@@ -2702,10 +2736,10 @@ def unlock_rule(state):
         tok = _ul_listing(); listed = True                   # 14 запросов — расписание монет начнётся со следующего прохода
         if tok:
             u.update(tok=tok, queue=sorted(tok, key=int), list_t=now, tries={}, n_ev=0)
-            circ = {}                                        # монеты в обращении по фьючерсам — для 🏦ᵐ; живёт до следующей загрузки
-            for coin, fs, cs, px in tok.values():
-                if cs and cs > 0:
-                    circ[fs] = max(circ.get(fs, 0.0), float(cs))
+            circ = {}                                        # монеты в обращении по фьючерсам — для 🏦ᵐ; живёт до следующей загрузки:
+            for coin, fs, cs, px in tok.values():            # фьючерс → [[монет, цена CMC, множитель фьючерса], …] — у одного
+                if cs and cs > 0 and px and px > 0:          # тикера бывает несколько монет CMC, нужную выбирает цена (_bfm_cap)
+                    circ.setdefault(fs, []).append([float(cs), float(px), _ul_mult(coin, fs)])
             u["circ"], u["circ_t"] = circ, now
             log("РАЗЛОК", f"CoinMarketCap: монет с разлоками и фьючерсом Binance {len(tok)} — обновляю расписание, "
                           f"по {UL_BATCH} за проход")
@@ -2738,9 +2772,14 @@ def unlock_rule(state):
             key = f"{fs}:{int(c['T'])}"
             if key in done or not now < c["T"] <= now + UL_HORIZON_D * 86400:
                 continue                                     # дальние разлоки — в следующих обновлениях
+            c.update(cid=cid, coin=coin, fs=fs, px=px, chk=now, ratio=None)
+            if not px or px <= 0:                            # у CMC нет цены монеты (неактивная запись): сверить токен
+                done[key] = now                              # с фьючерсом нельзя — под тикером фьючерса может быть другая монета
+                log("РАЗЛОК", _ul_what(c) + " — у CoinMarketCap нет цены этой монеты: сверить её с фьючерсом нельзя "
+                                           "(у разных монет бывают одинаковые тикеры), сделки не будет")
+                continue
             mark = trader.mark_price(fs) if c["T"] - UL_ENTRY_D * 86400 + UL_LATE_H * 3600 > now else None
-            c.update(cid=cid, coin=coin, fs=fs, px=px, chk=now,
-                     ratio=round(mark / (px * _ul_mult(coin, fs)), 4) if mark and px > 0 else None)
+            c["ratio"] = round(mark / (px * _ul_mult(coin, fs)), 4) if mark else None
             sched[key] = c
             if key not in old:
                 log("РАЗЛОК", _ul_what(c) + f"; получатели: {', '.join(c['names']) or '—'}; шорт "
@@ -2767,11 +2806,15 @@ def unlock_rule(state):
                 log("РАЗЛОК", what + f" — расписание монеты не обновлялось {(now - c['chk']) / 3600:.0f} ч (CoinMarketCap не "
                                      "отвечал), вход ждёт обновления")
             continue
+        if not c.get("px") or c["px"] <= 0:                 # запись расписания до исправления 01.12.2026: цены CMC нет —
+            del sched[key]; done[key] = now                  # токен с фьючерсом не сверить, сделки нет
+            log("РАЗЛОК", what + " — у CoinMarketCap нет цены этой монеты: сверить её с фьючерсом нельзя, сделки нет")
+            continue
         if c.get("ratio") is None:
             mark = trader.mark_price(c["fs"])
             if not mark:
                 continue                                     # Binance не отдал цену — повтор в следующем проходе
-            c["ratio"] = round(mark / (c["px"] * _ul_mult(c["coin"], c["fs"])), 4) if c["px"] > 0 else 1.0
+            c["ratio"] = round(mark / (c["px"] * _ul_mult(c["coin"], c["fs"])), 4)
         if not UL_PX[0] <= c["ratio"] <= UL_PX[1]:
             del sched[key]; done[key] = now
             log("РАЗЛОК", what + f" — цена фьючерса {c['ratio']:.2f} от цены CoinMarketCap: похоже, другой токен с тем же "
@@ -4322,6 +4365,8 @@ def chng_recent(sym, posts, now, hours=CH_CONFIRM_H):
 def chng_confirm(state, sym, price, rule, posts, now):
     """📘ᶜ — двойник 📘: открывается по тому же сигналу канала, только если за 6 ч до сигнала у монеты был CHNG ≥ 1.
     Посты прохода тянутся на LOOKBACK_H (5,5 ч): если они не покрывают 6 ч и подтверждения в них нет — догружаются один раз."""
+    if trader.contract(sym) is None and trader._contracts:
+        return None                    # как у 📘 (trader.virt_on_signal): фьючерса нет — цены не будет, сделку не закрыть
     hit = chng_recent(sym, posts, now)
     oldest = min((q["ts"] for q in posts), default=now)
     if (hit is None or hit[0] < CH_MIN) and oldest > now - CH_CONFIRM_H * 3600:
@@ -4494,9 +4539,9 @@ def _c4_load():
                 d = json.load(f)
             _c4 = {"rows": d.get("rows") or {}, "hours": {k: set(v) for k, v in (d.get("hours") or {}).items()},
                    "lo": d.get("lo"), "hi": d.get("hi"), "back": bool(d.get("back")), "gaps": d.get("gaps") or [],
-                   "dirty": False}
+                   "bcur": d.get("bcur"), "dirty": False}
         except Exception:
-            _c4 = {"rows": {}, "hours": {}, "lo": None, "hi": None, "back": False, "gaps": [], "dirty": False}
+            _c4 = {"rows": {}, "hours": {}, "lo": None, "hi": None, "back": False, "gaps": [], "bcur": None, "dirty": False}
     return _c4
 
 
@@ -4515,7 +4560,8 @@ def _c4_save():
     try:
         with open(C4_FILE + ".tmp", "w") as f:
             f.write(json.dumps({"rows": st["rows"], "hours": {k: sorted(v) for k, v in st["hours"].items()},
-                                "lo": st["lo"], "hi": st["hi"], "back": st["back"], "gaps": st["gaps"]}, separators=(",", ":")))
+                                "lo": st["lo"], "hi": st["hi"], "back": st["back"], "gaps": st["gaps"],
+                                "bcur": st.get("bcur")}, separators=(",", ":")))
         os.replace(C4_FILE + ".tmp", C4_FILE)
         st["dirty"] = False
     except OSError as e:
@@ -4590,14 +4636,15 @@ def c4_record(posts):
             time.sleep(0.5)
     st["gaps"] = [g for g in st["gaps"] if g[1] - 1 > g[0]]
     if not st["back"] and st["lo"] is not None:               # история за 32 сут — вниз от самого старого поста панели
-        cur = st["lo"]
-        while pages < C4_BACK_PAGES and time.time() - t0 < C4_PAGE_S:
+        cur = min(st["lo"], st.get("bcur") or st["lo"])       # место остановки — в панели: посты без таблицы займов st["lo"]
+        while pages < C4_BACK_PAGES and time.time() - t0 < C4_PAGE_S:   # не сдвигают, и догрузка начиналась бы с того же места
             got = _c4_page(cur); pages += 1
             if not got:
                 break
             for pid, ts, rk in got:
                 _c4_add(st, pid, ts, rk)
             cur = min(g[0] for g in got)
+            st["bcur"] = cur; st["dirty"] = True
             if min(g[1] for g in got) < time.time() - (C4_NEED_D + 1) * 86400:
                 st["back"] = True; st["dirty"] = True
                 log("КОМИТЕТ", "история канала за 32 сут догружена")
@@ -4710,7 +4757,8 @@ def c4_features(T, coin, fs, st, kl15, kl1h, fund, met, tkr, rates, mcap, btc, w
     while (h0 - run) in hs and run < 24 * 60:
         run += 1
     F["run"] = run
-    F["hold"] = min(1000.0, max(-1000.0, F["net7"] / max(rep, 1e3)))
+    F["hold"] = (min(1000.0, max(-1000.0, F["net7"] / max(rep, 1e3)))
+                 if rep == rep and F["net7"] == F["net7"] else None)   # NaN из поста → признака нет (max/min с NaN давали −1000)
     win = [ser[h] for h in sorted(ser) if T - 30 * D <= h < T]
     if len(win) >= 48:
         mb = _c4_median([w[0] for w in win]); mr = _c4_median([w[1] for w in win])
@@ -4876,15 +4924,20 @@ def _c4_metrics(fs, T, now):
     base = "https://fapi.binance.com/futures/data"
     out = {}
     for path, key in (("openInterestHist", "oi"), ("topLongShortPositionRatio", "top"), ("globalLongShortAccountRatio", "acc")):
-        rows, start = [], a0
-        for _ in range(3):
-            j = http_json(f"{base}/{path}?symbol={fs}USDT&period=1h&startTime={start * 1000}&endTime={T1 * 1000}&limit=500", 20)
+        rows, end = [], T1                                   # при limit Binance отдаёт ПОСЛЕДНИЕ строки окна [startTime, endTime],
+        for _ in range(3):                                   # поэтому страницы идут назад: конец следующей — перед самой ранней
+            j = http_json(f"{base}/{path}?symbol={fs}USDT&period=1h&startTime={a0 * 1000}&endTime={end * 1000}&limit=500", 20)
             if not isinstance(j, list):
                 return None, None
             rows += j
             if len(j) < 500:
                 break
-            start = int(j[-1]["timestamp"]) // 1000 + 1
+            try:
+                end = min(int(x["timestamp"]) for x in j) // 1000 - 1
+            except (KeyError, TypeError, ValueError):
+                return None, None
+            if end < a0:
+                break
         for x in rows:
             try:
                 t = int(x["timestamp"]) // 1000
@@ -4894,15 +4947,15 @@ def _c4_metrics(fs, T, now):
                     out.setdefault(t, [None, None, None, None])[2 if key == "top" else 3] = float(x["longShortRatio"])
             except (KeyError, TypeError, ValueError):
                 continue
-    j = http_json(f"{base}/takerlongshortRatio?symbol={fs}USDT&period=5m&startTime={(T1 - 300) * 1000}"
-                  f"&endTime={(T1 - 300) * 1000}&limit=1", 20)
-    tkr = None
-    if isinstance(j, list) and j:
+    j = http_json(f"{base}/takerlongshortRatio?symbol={fs}USDT&period=5m&startTime={(T1 - 900) * 1000}"
+                  f"&endTime={T1 * 1000}&limit=5", 20)
+    tkr = None                                               # нужна строка с отметкой T1 − 300 (окно [T1 − 5 мин, T1), как строка
+    for x in j if isinstance(j, list) else ():               # архива в T1); при endTime = T1 − 300 Binance отдаёт предыдущую
         try:
-            if int(j[0]["timestamp"]) // 1000 == T1 - 300:
-                tkr = float(j[0]["buySellRatio"])
+            if int(x["timestamp"]) // 1000 == T1 - 300:
+                tkr = float(x["buySellRatio"])
         except (KeyError, TypeError, ValueError):
-            tkr = None
+            continue
     return {t: tuple(v) for t, v in out.items() if v[0] is not None}, tkr
 
 
@@ -5050,10 +5103,14 @@ def c4_rule(state):
         note = (f"комитет: выполнено правил {v} из 100 (нужно ≥ {C4_K}); займ {F['bor'] / 1e6:.2f} млн $, OI за 4 ч "
                 + (f"{F['doi4'] * 100:+.1f}%" if F.get("doi4") is not None else "—")
                 + ", лонг/шорт счетов за сутки " + (f"{F['dlsr24']:+.2f}" if F.get("dlsr24") is not None else "—"))
-        m = trader.virt_open(state, "virtual_C4", fs, "🗳", note, price=px, hold_h=C4_HOLD_H)
+        # срок — до следующей отметки сетки (в бэктесте выход в T + 4 ч): сделка закроется в начале прохода следующего окна
+        # (virt_manage идёт раньше правил), и монета с сигналом в соседних окнах входит в каждом из них
+        m = trader.virt_open(state, "virtual_C4", fs, "🗳", note, price=px,
+                             hold_h=round(max((T + C4_HOLD_H * 3600 - time.time()) / 3600, 0.25), 2))
         if m:
-            t = state["virtual_C4"]["trades"][-1]
-            if t.get("sym") == fs and not t.get("closed") and basket:
+            tr = (state.get("virtual_C4") or {}).get("trades") or []
+            t = tr[-1] if tr else None                       # virt_open мог вернуть и отказ (баланс) — журнал тогда пуст
+            if t and t.get("sym") == fs and not t.get("closed") and basket:
                 t["alt_px"] = basket
             msgs.append(m)
         log("КОМИТЕТ", f"{fs}: голосов {v} → вход" + ("" if m else " (не открыт: занято, баланс или нет цены)"))
@@ -5232,12 +5289,44 @@ def scan(state, dry):
     return cands
 
 
+STATE_BAK = STATE_FILE + ".bak"                         # копия состояния раз в час — на случай испорченного state.json
+_state_note = []                                        # разовое сообщение в чат после восстановления состояния из копии
+
+
 def load_state():
+    """Состояние бота. Файла нет — пустое (первый запуск). Файл есть, но не читается (обрезан при сбое питания, диска) —
+    раньше бот молча начинал с пустого состояния и первой же записью стирал все журналы, балансы и подписчиков. Теперь
+    испорченный файл откладывается рядом (state.json.bad-<время>), а состояние берётся из часовой копии state.json.bak;
+    нет и копии — запуск с пустым состоянием, испорченный файл остаётся для ручного восстановления."""
+    s = None
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             s = json.load(f)
-    except Exception:
+        if not isinstance(s, dict):
+            raise ValueError("в файле не словарь")
+    except FileNotFoundError:
         s = {}
+    except Exception as e:
+        bad = f"{STATE_FILE}.bad-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}"
+        try:
+            os.replace(STATE_FILE, bad)
+        except OSError:
+            bad = "(отложить не удалось)"
+        s = None
+        try:
+            with open(STATE_BAK, encoding="utf-8") as f:
+                s = json.load(f)
+            age = (time.time() - os.path.getmtime(STATE_BAK)) / 60
+            if not isinstance(s, dict):
+                raise ValueError("в копии не словарь")
+            log(f"СОСТОЯНИЕ: {STATE_FILE} не читается ({e!r}) — отложен как {os.path.basename(bad)}, состояние взято из копии "
+                f"{age:.0f} мин назад")
+            _state_note.append(f"⚠️ Файл состояния бота был испорчен. Состояние восстановлено из копии {age:.0f} мин назад; "
+                               "сделки и закрытия журналов за это время могли потеряться.")
+        except Exception as e2:
+            s = {}
+            log(f"СОСТОЯНИЕ: {STATE_FILE} не читается ({e!r}) — отложен как {os.path.basename(bad)}; копии нет или она тоже "
+                f"не читается ({e2!r}). Запуск с пустым состоянием: журналы и подписчики — в отложенном файле")
     s.setdefault("subscribers", [])
     s.setdefault("alerts", [])
     s.setdefault("update_offset", 0)
@@ -5245,19 +5334,37 @@ def load_state():
 
 
 _saved = [None]                                         # последний записанный текст state.json
+_bak_t = [0.0]                                          # когда записана копия state.json.bak
+
+
+def _write_atomic(path, text):
+    """Запись через временный файл с fsync и переименованием: после сбоя питания остаётся либо старый файл, либо новый."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    os.replace(tmp, path)
 
 
 def save_state(s):
     """state.json: одной строкой (быстрый кодировщик json вместо медленного с отступами) и только если что-то изменилось —
-    раньше файл целиком переписывался после каждого опроса Telegram, 3–4 раза в минуту."""
+    раньше файл целиком переписывался после каждого опроса Telegram, 3–4 раза в минуту. Раз в час — копия state.json.bak
+    (load_state берёт её, если основной файл не читается)."""
     text = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
     if text == _saved[0]:
         return
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, STATE_FILE)
+    _write_atomic(STATE_FILE, text)
     _saved[0] = text
+    if time.time() - _bak_t[0] >= 3600:
+        try:
+            _write_atomic(STATE_BAK, text)
+            _bak_t[0] = time.time()
+        except OSError as e:
+            log("СОСТОЯНИЕ: копия state.json.bak не записана:", repr(e))
 
 
 def log_resources(durs):
@@ -5304,12 +5411,27 @@ def cycle(dry, state=None):
     """Один проход: канал → сигналы/сделки → отчёты → сопровождение позиций. Возвращает кандидатов."""
     state = state if state is not None else load_state()
     trader.configure(state)
+    while _state_note:                                       # состояние восстановлено из копии — один раз сказать в чат
+        broadcast(state, _state_note.pop(0), dry)
     try:
         exec_recheck(state, dry)
     except Exception as e:
         log("ошибка повторной проверки ключей:", repr(e))
-    cands = scan(state, dry)
-    followups(state, dry)
+    try:                                                     # сначала — закрытия виртуальных журналов: сделка, у которой вышел
+        for msg in trader.virt_manage(state):                # срок, не должна мешать входу правила в этом же проходе (в бэктестах
+            log(msg)                                         # выход и новый вход — в один момент); и сбой правил не задержит выходы
+            broadcast(state, msg, dry)
+    except Exception as e:
+        log("ошибка виртуального журнала:", repr(e))
+    cands = []
+    try:
+        cands = scan(state, dry)
+    except Exception as e:
+        log("ошибка прохода (scan):", repr(e))
+    try:
+        followups(state, dry)
+    except Exception as e:
+        log("ошибка прохода (followups):", repr(e))
     try:
         for msg in funding_switch_watch(state):
             broadcast(state, msg, dry)
@@ -5341,12 +5463,6 @@ def cycle(dry, state=None):
             broadcast(state, msg, dry)
     except Exception as e:
         log("ошибка исполнителя:", repr(e))
-    try:
-        for msg in trader.virt_manage(state):
-            log(msg)
-            broadcast(state, msg, dry)
-    except Exception as e:
-        log("ошибка виртуального журнала:", repr(e))
     save_state(state)
     return cands
 

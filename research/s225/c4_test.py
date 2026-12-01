@@ -108,7 +108,12 @@ def fake_http_json(url, timeout=30):
         name = path.rsplit("/", 1)[1]
         a, b = int(p["startTime"]) // 1000, int(p["endTime"]) // 1000
         step = 300 if p["period"] == "5m" else H
-        hrs = list(range(a // step * step + (step if a % step else 0), b + 1, step))[:int(p["limit"])]
+        if a > b:
+            return None                                          # настоящий Binance: 400 «parameter 'endTime' is invalid»
+        if name == "takerlongshortRatio":                        # окно 5 мин с отметкой t отбирается по своему концу t + 300
+            a, b = a - step, b - step
+        # как настоящий Binance (проверено 01.12.2026): при limit отдаются ПОСЛЕДНИЕ строки окна, а не первые
+        hrs = list(range(a // step * step + (step if a % step else 0), b + 1, step))[-int(p["limit"]):]
         if name == "openInterestHist":
             return [{"timestamp": h * 1000, "sumOpenInterest": "1000", "sumOpenInterestValue": "1000"} for h in hrs]
         if name == "takerlongshortRatio":
@@ -268,8 +273,9 @@ NODATA.add("BBB")
 msgs = scanner.c4_rule(state)
 tr = {t["sym"]: t for t in state.get("virtual_C4", {}).get("trades", [])}
 check(len(msgs) == 1 and set(tr) == {"AAA", "1000CCC"} and "🗳" in msgs[0], "вход по AAA и 1000CCC одним сообщением")
-check(all(t["hold_h"] == 4.0 and abs(t["sl"] / t["entry"] - 1.10) < 1e-9 and t.get("alt_px") for t in tr.values()),
-      "шорт 4 ч, стоп +10%, корзина альтов записана в сделку")
+check(all(abs(t["opened"] + t["hold_h"] * 3600 - (T + 4 * 3600)) < 60 and abs(t["sl"] / t["entry"] - 1.10) < 1e-9
+          and t.get("alt_px") for t in tr.values()),
+      "шорт до следующей отметки сетки (T + 4 ч), стоп +10%, корзина альтов записана в сделку")
 check("YNG" not in tr and "USDC" not in tr and not state["c4"]["done"], "молодой фьючерс и стейблкоин — мимо; BBB без данных — ждём")
 check(len(tr["AAA"]["alt_px"]) == len([s for s in PERP if s != "BTC"]) and "BTCUSDT" not in tr["AAA"]["alt_px"],
       "корзина — все фьючерсы с оборотом ≥ 5 млн $, кроме BTC")

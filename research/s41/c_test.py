@@ -12,6 +12,7 @@ import scanner, trader  # noqa: E402
 
 trader.mark_price = lambda sym: 1.0
 trader.funding_hourly = lambda sym: None
+trader._contracts.update({f"{s}USDT": {"onboard": 0} for s in ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "1000PEPE")})  # список Binance
 calls = {"fetch": 0}
 fails = []
 
@@ -70,6 +71,13 @@ scanner.fetch_posts = lambda h, **kw: []
 posts = [post(now - 5.4 * 3600, {}), post(now - 600, {"FFF": ("1M", "200K", "5.0", "0.00")})]
 check(scanner.chng_confirm(state, "FFF", 1.0, "pump", posts, now) is None, "догрузка не удалась — не открыт, без ошибки")
 scanner.fetch_posts = orig_fetch
+
+# 7б. монеты нет среди бессрочных фьючерсов (в канале PEPE, фьючерс — 1000PEPE; монета без фьючерса) → как у 📘, без сделки
+posts = [post(now - 7 * 3600, {}), post(now - 3600, {"PEPE": ("1M", "200K", "5.0", "3.0"), "NOFUT": ("1M", "200K", "5.0", "3.0")})]
+check(scanner.chng_confirm(state, "PEPE", 1e-5, "pump", posts, now) is None
+      and scanner.chng_confirm(state, "NOFUT", 1.0, "pump", posts, now) is None
+      and all(t["sym"] not in ("PEPE", "NOFUT") for t in state["virtual_1525C"]["trades"]),
+      "монеты нет на фьючерсах Binance (PEPE при 1000PEPE, монета без фьючерса) — двойник не открыт, как 📘")
 
 # 8. место в описании журналов: двойник после 📘, со ссылкой на него, со своими правилами
 keys = list(trader.VIRTUALS)

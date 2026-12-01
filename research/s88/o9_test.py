@@ -116,7 +116,9 @@ check(set(CALLS["kl"]) == {"AAA", "BBB", "CCC", "DDD", "1000PEPE"},
       f"свечи запрошены только у кандидатов с рынком к воне и размахом ≥ 5% ({sorted(set(CALLS['kl']))})")
 check(len(m) == 2 and all("⏰" in x for x in m), "два сообщения ⏰ в чат")
 t = next(x for x in state["virtual_O9"]["trades"] if x["sym"] == "AAA")
-check(t["lev"] == 1 and t["tp_pct"] == 10 and t["sl_pct"] == 25 and t["hold_h"] == 48, "плечо ×1, тейк 10 / стоп 25, 48 ч")
+check(t["lev"] == 1 and t["tp_pct"] == 10 and t["sl_pct"] == 25
+      and abs(t["opened"] + t["hold_h"] * 3600 - (DAY0 + 3600 + 47.75 * 3600)) < 60,
+      "плечо ×1, тейк 10 / стоп 25, срок — до 00:45 UTC через двое суток (47 ч 45 мин от 01:00)")
 check(state.get("o9_last_T") == DAY0 + 3600, "час отмечен проверенным")
 
 # 3. повторный проход в тот же час — без дублей
