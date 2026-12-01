@@ -2497,8 +2497,10 @@ def open9_rule(state):
     01:00 UTC (10:00 по Корее), — фьючерсы Binance монет, которые торгуются к воне на Upbit или Bithumb. Рост за час
     00:00–01:00 UTC (закрытие 15-мин свечи в 01:00 к закрытию в 00:00) ≥ 5%, доля Upbit + Bithumb в обороте этого часа
     вместе с фьючерсом Binance ≥ 20%, фьючерс запущен не меньше суток назад → виртуальный шорт, тейк 10 / стоп 25 / 48 ч,
-    плечо ×1. Если Binance или корейская биржа не отдали данные монеты, проход повторяется до 8 мин после 01:00 UTC
-    (открытые сделки не дублируются). Возвращает сообщения для чата."""
+    плечо ×1. Двойник ⏰²⁴ (research/s277, по «да» владельца 01.12.2026) входит в те же сделки: выход через сутки (23 ч
+    45 мин — до проверки следующего дня), без тейка, стоп +10%; совместный вход — строкой к сообщению ⏰. Если Binance или
+    корейская биржа не отдали данные монеты, проход повторяется до 8 мин после 01:00 UTC (открытые сделки
+    не дублируются). Возвращает сообщения для чата."""
     T = candle_due(state, "o9_last_T", "9 УТРА", step=3600)
     if T is None:
         return []
@@ -2559,12 +2561,16 @@ def open9_rule(state):
         if on and T - on < 86400:
             log("9 УТРА", s, note + f" — фьючерс запущен {(T - on) / 3600:.0f} ч назад, моложе суток, пропуск")
             continue
-        was = _virt_is_open(state, "virtual_O9", s)
+        was = _virt_is_open(state, "virtual_O9", s), _virt_is_open(state, "virtual_O924", s)
         m = trader.virt_open(state, "virtual_O9", s, "O9", note, price=c)
-        opened = not was and _virt_is_open(state, "virtual_O9", s)
-        log("9 УТРА", s, note + (" → шорт ⏰" if opened else " — сделка не открыта (уже есть, кулдаун или нет цены)"))
-        if m:
-            msgs.append(m)
+        m24 = trader.virt_open(state, "virtual_O924", s, "O9", note, price=c)        # ⏰²⁴: выход через сутки, стоп 10%
+        new = not was[0] and _virt_is_open(state, "virtual_O9", s), not was[1] and _virt_is_open(state, "virtual_O924", s)
+        log("9 УТРА", s, note + (" → шорт ⏰" if new[0] else " — сделка не открыта (уже есть, кулдаун или нет цены)")
+            + ("; шорт ⏰²⁴" if new[1] else "; ⏰²⁴ не открыта (уже есть, кулдаун или нет цены)"))
+        if all(new):                                                                # обычно входят вместе
+            msgs.append(m + "\n⏰²⁴ тот же шорт: выход через сутки (23 ч 45 мин), без тейка, стоп 10%")
+        else:
+            msgs += [x for x in (m, m24) if x]
     if fail and time.time() - T <= O9_LATE:
         candle_retry("o9_last_T", "не получены свечи или корейский оборот: " + ", ".join(fail))
         return msgs
