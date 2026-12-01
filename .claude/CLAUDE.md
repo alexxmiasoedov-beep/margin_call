@@ -866,8 +866,8 @@
     тогда делать заново по `research/s299/ВЫВОДЫ.md`, раздел Б):
     - ~~`fix/channel`~~ — **проверено и влито в `main` 01.12** (пакет 2а: повторы у 📢, 🆕, ↩️, 💸, 🔑, предохранитель
       CMC и DefiLlama, защита `scan`; 🌊 не менялся) — `research/s300/fix2_channel_test.py` (87 проверок);
-    - `/home/user/wt_korea` (`fix/korea`): 🔝, 👀 (повтор входа без цены, защита от простоя), `korea_rule`, `turkey_rule`,
-      кэш списка рынков — `fix2_korea_test.py` (80 проверок);
+    - ~~`fix/korea`~~ — **проверено и влито в `main` 01.12** (пакет 2б: 🔝, 👀, `korea_rule`, `turkey_rule`, кэш списка
+      рынков, тёзки тикеров с полосой цены 0,1–10) — `fix2_korea_test.py` (80 проверок);
     - `/home/user/wt_whales` (`fix/whales`): семья 🐋 и самописец `kr_ticks_watch` — `fix3_whales_test.py` (39),
       `fix3_ticks_test.py` (21); исполнитель остановлен посреди работы (`_wds_enter`, `_wds_rule`,
       `whale_deposit_rule` не доделаны) — проверять особенно внимательно или отложить;
