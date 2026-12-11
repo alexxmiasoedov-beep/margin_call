@@ -83,15 +83,16 @@ def vtrade(g, js, sides, bars=BARS, sl=SL):
     return np.where(ok, r, np.nan)
 
 
-def table(G, kind, delta, with_pl=False):
+def table(G, kind, delta, with_pl=False, bars=BARS):
     rows = []
     for coin in mj.COINS:
         g = G[coin]; P = PRE[coin]
-        js, sd = events(g, P, delta, kind)
-        r = vtrade(g, js, sd)
+        js, sd = events(g, P, delta, kind, cool=bars)
+        js, sd = js[js + bars < mj.N], sd[js + bars < mj.N]
+        r = vtrade(g, js, sd, bars)
         d = pd.DataFrame(dict(c=coin, j=js, side=sd, T=mj.bar_end(js).astype(np.int64), r=r))
         if with_pl:
-            d["pl"] = [lib.placebo(g, int(j), int(s), BARS, SL) for j, s in zip(js, sd)]
+            d["pl"] = [lib.placebo(g, int(j), int(s), bars, SL) for j, s in zip(js, sd)]
         rows.append(d)
     E = pd.concat(rows, ignore_index=True)
     a, b = mj.PER["P1"][0], mj.PER["P3"][1]
@@ -123,6 +124,32 @@ def check(G):
                 bad += 1
             n += 1
     print(f"сверка vtrade и mj.trade: {n} входов, расхождений {bad}")
+
+
+def test(G):
+    res = {}
+    names = {"cross": "Г27 пробой круглого уровня → по ходу", "touch": "Г28 касание круглого уровня → против"}
+    a, b = mj.PER["P3"]
+    for kind in ("cross", "touch"):
+        E = table(G, kind, 0.0, with_pl=True)
+        ok = mj.report(E, "r", "pl", f"{names[kind]}, 4 ч, стоп 3%")
+        m6, m3 = [], []
+        for d in np.round(np.arange(0, 1, 0.01), 2):
+            X = E if d == 0 else table(G, kind, d)
+            m6.append(X["r"].mean()); m3.append(X.loc[(X["T"] >= a) & (X["T"] < b), "r"].mean())
+        m6, m3 = np.array(m6), np.array(m3)
+        r6 = int((m6[1:] < m6[0]).sum()); r3 = int((m3[1:] < m3[0]).sum())
+        mech = r6 >= 95
+        print(f"  механизм: круглая сетка за шесть лет {m6[0]:+.3%}, выше {r6} из 99 сдвигов (медиана сдвигов {np.median(m6[1:]):+.3%},"
+              f" 5–95% {np.percentile(m6[1:], 5):+.3%} … {np.percentile(m6[1:], 95):+.3%}) → {'да' if mech else 'нет'};"
+              f" на P3 выше {r3} из 99")
+        res[names[kind]] = (ok, mech)
+        print("  по монетам и периодам (средний доход):")
+        print(lib.by_coin(E).to_string())
+        for bars, nm in ((4, "1 ч"), (96, "24 ч")):
+            mj.report(table(G, kind, 0.0, with_pl=True, bars=bars), "r", "pl", f"  для отчёта: {names[kind]}, срок {nm}")
+        E.to_pickle(f"{D}/{kind}.pkl")
+    print("ИТОГ (порог, механизм):", res)
 
 
 if __name__ == "__main__":
