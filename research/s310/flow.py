@@ -96,9 +96,65 @@ def freq(G):
               f" автокорреляция S(t), S(t−4 ч) {M['S'].autocorr():+.2f}")
 
 
+def rep(E, col, pl, label, need=True):
+    """Окно W0–W1: сделок в месяц, среднее, t по неделям, половины по медиане входа, сверх плацебо; порог s309/s310."""
+    x = E[E[col].notna()].copy()
+    if len(x) < 10:
+        print(f"--- {label}: мало сделок ({len(x)})"); return False
+    s = mj.tstat(x[col], x["T"]); mo = mj.months(W0, W1)
+    med = x["T"].median(); h1, h2 = x[x["T"] <= med], x[x["T"] > med]
+    s1, s2 = mj.tstat(h1[col], h1["T"]), mj.tstat(h2[col], h2["T"])
+    d = (x[col] - x[pl]); okd = d.notna(); sp = mj.tstat(d[okd], x["T"][okd])
+    print(f"--- {label}\n  n {s['n']} ({s['n'] / mo:.1f}/мес) {s['m']:+.3%} (t {s['t']:+.2f}) | половины {s1['m']:+.3%} (t {s1['t']:+.1f})"
+          f" / {s2['m']:+.3%} (t {s2['t']:+.1f}) | плацебо {x[pl].mean():+.3%}, сверх {sp['m']:+.3%} (t {sp['t']:+.2f})")
+    if not need:
+        return False
+    ok = [("≥ 20 в мес.", s["n"] / mo >= 20), ("среднее > 0", s["m"] > 0), ("t ≥ 3", s["t"] >= 3),
+          ("половины > 0", s1["m"] > 0 and s2["m"] > 0), ("сверх плацебо t ≥ 2", sp["t"] >= 2)]
+    print("  порог: " + "; ".join(f"{a} {'да' if b else 'НЕТ'}" for a, b in ok))
+    return all(b for _, b in ok)
+
+
+def run(G, E, bars=HOLD, sl=SL, shift=0):
+    r, p = [], []
+    for _, e in E.iterrows():
+        g = G[e["coin"]]; j = int(e["j"]) + shift
+        x = mj.trade(g, j, int(e["side"]), bars, sl)
+        r.append(x[0] if x else np.nan); p.append(lib.placebo(g, j, int(e["side"]), bars, sl))
+    E = E.copy(); E["r"] = r; E["pl"] = p
+    return E
+
+
+def test(G):
+    E = run(G, events(G, "fo"))
+    ok = rep(E, "r", "pl", f"Г26 основная: поток OTM, |z| ≥ {ZK}, за тейкерами, 24 ч, стоп 5%, BTC + ETH")
+    A = run(G, events(G, "fa"))
+    rep(A, "r", "pl", "  механизм: то же на потоке ATM", need=False)
+    y = np.r_[E["r"].values, A["r"].values]; Dm = np.r_[np.ones(len(E)), np.zeros(len(A))]
+    T = np.r_[E["T"].values, A["T"].values]
+    sys.path.insert(0, "/home/user/mc_research/research/s309")
+    from opt import clus_diff
+    b, t = clus_diff(y, Dm, T)
+    print(f"  механизм: OTM − ATM {b:+.3%} (t {t:+.2f})")
+    for c in ("BTC", "ETH"):
+        rep(E[E["coin"] == c], "r", "pl", f"  для отчёта: {c}", need=False)
+    for bars, nm in ((16, "4 ч"), (288, "72 ч")):
+        rep(run(G, events(G, "fo", cool=bars), bars), "r", "pl", f"  для отчёта: срок {nm}", need=False)
+    rep(run(G, events(G, "fo"), shift=1), "r", "pl", "  для отчёта: вход на 15 мин позже", need=False)
+    for zk in (1.5, 2.0):
+        rep(run(G, events(G, "fo", zk)), "r", "pl", f"  для отчёта: |z| ≥ {zk}", need=False)
+    rep(run(G, events(G, "fo", follow=False)), "r", "pl", "  для отчёта: против тейкеров", need=False)
+    for col, nm in (("fc", "колл"), ("fp", "пут")):
+        rep(run(G, events(G, col)), "r", "pl", f"  для отчёта: только {nm} (все дельты)", need=False)
+    E.to_pickle(f"{D}/g26.pkl")
+    print("ИТОГ: Г26", ok)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["build"]:
         for c in ("BTC", "ETH"):
             build(c)
     elif sys.argv[1:2] == ["freq"]:
         freq(mj.grid())
+    elif sys.argv[1:2] == ["test"]:
+        test(mj.grid())
